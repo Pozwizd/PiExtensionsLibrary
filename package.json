@@ -1,0 +1,14 @@
+{
+  "name": "@local/pi-extensions-library",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Locally maintained pi extension library",
+  "keywords": ["pi-package"],
+  "pi": {
+    "extensions": ["./extensions"]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  }
+}

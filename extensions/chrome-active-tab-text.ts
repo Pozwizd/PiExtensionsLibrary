@@ -1,0 +1,592 @@
+import {
+  formatSize,
+  truncateHead,
+  type ExtensionAPI,
+} from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+
+const BRIDGE_HTTP_URL = process.env.CHROME_AGENT_BRIDGE_URL ?? "http://127.0.0.1:17374";
+const REQUEST_TIMEOUT_MS = readPositiveInteger(process.env.CHROME_AGENT_BRIDGE_TIMEOUT_MS, 23_000);
+const PAGE_TEXT_MAX_BYTES = 42 * 1024;
+const TOOL_OUTPUT_MAX_BYTES = 48 * 1024;
+const TOOL_OUTPUT_MAX_LINES = 2_000;
+
+type JsonObject = Record<string, unknown>;
+
+function readPositiveInteger(value: string | undefined, fallback: number) {
+  const parsed = Number(value);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function bridgeUrl(path: string) {
+  const base = BRIDGE_HTTP_URL.endsWith("/") ? BRIDGE_HTTP_URL : `${BRIDGE_HTTP_URL}/`;
+  return new URL(path.replace(/^\//, ""), base);
+}
+
+function errorMessage(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function actionableBridgeError(message: string) {
+  const guidance: Record<string, string> = {
+    EXTENSION_NOT_CONNECTED:
+      "Chrome extension is not connected. Start the bridge, load Agent Page Text Access in Chrome, and enable its toggle.",
+    EXTENSION_DISCONNECTED: "Chrome extension disconnected while reading the page. Re-enable it and retry.",
+    EXTENSION_TIMEOUT: "Chrome extension did not answer before the bridge timeout.",
+    ACCESS_DISABLED: "Browser page access is disabled. Enable the toggle in Agent Page Text Access.",
+    NO_ACTIVE_TAB: "Chrome has no readable active tab.",
+    NO_READABLE_ACTIVE_TAB: "The focused surface is an AWS helper page and no safe AWS Console tab was found in that window.",
+    UNSUPPORTED_PAGE: "The active tab is restricted and cannot be read (for example, a chrome:// page).",
+  };
+
+  return guidance[message] ?? message;
+}
+
+async function callBridge(
+  path: string,
+  signal?: AbortSignal,
+  options: { method?: "GET" | "POST" } = {},
+): Promise<JsonObject> {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timeout = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, REQUEST_TIMEOUT_MS);
+  const onAbort = () => controller.abort();
+  signal?.addEventListener("abort", onAbort, { once: true });
+
+  try {
+    const response = await fetch(bridgeUrl(path), {
+      method: options.method ?? "GET",
+      headers: { accept: "application/json" },
+      signal: controller.signal,
+    });
+    const body = await response.text();
+    let json: unknown;
+
+    try {
+      json = body ? JSON.parse(body) : {};
+    } catch {
+      throw new Error(`Bridge returned invalid JSON (HTTP ${response.status}).`);
+    }
+
+    if (!json || typeof json !== "object" || Array.isArray(json)) {
+      throw new Error(`Bridge returned an invalid response (HTTP ${response.status}).`);
+    }
+
+    const data = json as JsonObject;
+    if (!response.ok || data.ok !== true) {
+      const raw = typeof data.error === "string" ? data.error : `BRIDGE_HTTP_${response.status}`;
+      throw new Error(actionableBridgeError(raw));
+    }
+
+    return data;
+  } catch (error) {
+    if (signal?.aborted) {
+      throw new Error("Browser page request was cancelled.");
+    }
+    if (timedOut) {
+      throw new Error(`Bridge request timed out after ${REQUEST_TIMEOUT_MS}ms.`);
+    }
+    if (error instanceof TypeError) {
+      throw new Error(
+        `Cannot reach the browser bridge at ${BRIDGE_HTTP_URL}. Start WorkPi/mcp-bridge with npm start.`,
+      );
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+    signal?.removeEventListener("abort", onAbort);
+  }
+}
+
+function optionalNumber(value: unknown) {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function requiredNonNegativeInteger(value: unknown, name: string) {
+  if (!Number.isInteger(value) || Number(value) < 0) {
+    throw new Error(`${name} must be a non-negative integer.`);
+  }
+  return Number(value);
+}
+
+function requiredImagePayload(data: JsonObject) {
+  const imageData = typeof data.data === "string" ? data.data : "";
+  const mimeType = typeof data.mimeType === "string" ? data.mimeType : "";
+  if (!imageData || !["image/png", "image/jpeg", "image/webp", "image/gif"].includes(mimeType)) {
+    throw new Error("Bridge returned an invalid or unsupported image payload.");
+  }
+  return { imageData, mimeType };
+}
+
+function oneLine(value: unknown, maxLength: number) {
+  if (typeof value !== "string") return "";
+  const normalized = value.replace(/\s+/g, " ").trim();
+  return normalized.length > maxLength ? `${normalized.slice(0, maxLength - 1)}…` : normalized;
+}
+
+function utf8Prefix(value: string, maxBytes: number) {
+  const bytes = Buffer.from(value, "utf8");
+  if (bytes.length <= maxBytes) return value;
+
+  let end = maxBytes;
+  while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;
+  return bytes.subarray(0, end).toString("utf8");
+}
+
+function boundedJson(value: unknown) {
+  const raw = JSON.stringify(value, null, 2);
+  const output = truncateHead(raw, {
+    maxLines: TOOL_OUTPUT_MAX_LINES,
+    maxBytes: TOOL_OUTPUT_MAX_BYTES,
+  });
+  if (!output.firstLineExceedsLimit) return output.content;
+  return `${utf8Prefix(raw, TOOL_OUTPUT_MAX_BYTES - 100)}\n[output truncated at ${formatSize(TOOL_OUTPUT_MAX_BYTES)}]`;
+}
+
+function queryPath(path: string, values: Record<string, string | number | boolean | undefined>) {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(values)) {
+    if (value !== undefined && value !== "") query.set(key, String(value));
+  }
+  const encoded = query.toString();
+  return encoded ? `${path}?${encoded}` : path;
+}
+
+export default function chromeActiveTabText(pi: ExtensionAPI) {
+  pi.registerTool({
+    name: "get_active_tab_text",
+    label: "Read active browser tab",
+    description:
+      "Read an accessibility-style text outline from the active Chrome tab. Output is bounded to 48KB. " +
+      "Use offset to continue when nextOffset is returned.",
+    promptSnippet: "Read the visible structure and text of the active Chrome tab",
+    promptGuidelines: [
+      "Use get_active_tab_text when the user asks you to inspect the page currently open in Chrome; use nextOffset to continue a truncated result.",
+    ],
+    parameters: Type.Object(
+      {
+        offset: Type.Optional(
+          Type.Integer({ minimum: 0, description: "Character offset at which to start reading page text." }),
+        ),
+        maxChars: Type.Optional(
+          Type.Integer({
+            minimum: 1_000,
+            maximum: 100_000,
+            description: "Maximum source characters to consider before the 48KB output safety limit. Default: 40000.",
+          }),
+        ),
+      },
+      { additionalProperties: false },
+    ),
+    async execute(_toolCallId, params, signal) {
+      const data = await callBridge("/get_active_tab_text", signal);
+      const sourceText = typeof data.text === "string" ? data.text : "";
+      const offset = Math.min(params.offset ?? 0, sourceText.length);
+      const maxChars = params.maxChars ?? 40_000;
+      const candidate = sourceText.slice(offset, offset + maxChars);
+      const initialPage = truncateHead(candidate, {
+        maxLines: TOOL_OUTPUT_MAX_LINES - 20,
+        maxBytes: PAGE_TEXT_MAX_BYTES,
+      });
+      const page = initialPage.firstLineExceedsLimit
+        ? (() => {
+            const content = utf8Prefix(candidate, PAGE_TEXT_MAX_BYTES);
+            return {
+              ...initialPage,
+              content,
+              outputLines: content ? 1 : 0,
+              outputBytes: Buffer.byteLength(content, "utf8"),
+            };
+          })()
+        : initialPage;
+      const consumedChars = page.content.length;
+      const nextOffset = offset + consumedChars < sourceText.length ? offset + consumedChars : undefined;
+      const sourceWasTruncated = data.truncated === true;
+      const sourceTruncationReasons = Array.isArray(data.truncationReasons)
+        ? data.truncationReasons.filter((value): value is string => typeof value === "string")
+        : [];
+
+      const header = [
+        `[browser-tab] ${oneLine(data.title, 500) || "(untitled)"}`,
+        `[url] ${oneLine(data.url, 2_000) || "(unknown)"}`,
+        `[range] ${offset}-${offset + consumedChars} of ${sourceText.length} characters`,
+        "",
+      ].join("\n");
+      const notices: string[] = [];
+
+      if (nextOffset !== undefined) {
+        notices.push(`[output truncated; call again with offset=${nextOffset}]`);
+      }
+      if (sourceWasTruncated) {
+        const reasonText = sourceTruncationReasons.length ? `: ${sourceTruncationReasons.join(", ")}` : "";
+        notices.push(`[the Chrome extractor reported that the page snapshot itself was truncated${reasonText}]`);
+      }
+
+      const output = `${header}${page.content || "(No readable page text.)"}${
+        notices.length ? `\n\n${notices.join("\n")}` : ""
+      }`;
+      const safeOutput = truncateHead(output, {
+        maxLines: TOOL_OUTPUT_MAX_LINES,
+        maxBytes: TOOL_OUTPUT_MAX_BYTES,
+      });
+
+      return {
+        content: [{ type: "text", text: safeOutput.content }],
+        details: {
+          url: typeof data.url === "string" ? data.url : undefined,
+          title: typeof data.title === "string" ? data.title : undefined,
+          textMode: typeof data.textMode === "string" ? data.textMode : undefined,
+          sourceTextLength: sourceText.length,
+          offset,
+          returnedCharacters: consumedChars,
+          returnedBytes: page.outputBytes,
+          nextOffset,
+          truncated: nextOffset !== undefined || page.truncated || safeOutput.truncated || sourceWasTruncated,
+          truncatedBy: page.truncatedBy,
+          sourceWasTruncated,
+          sourceTruncationReasons,
+          extraction: data.extraction,
+          frameCount: optionalNumber(data.frameCount),
+          usefulFrameCount: optionalNumber(data.usefulFrameCount),
+          skippedNoisyFrameCount: optionalNumber(data.skippedNoisyFrameCount),
+          stats: data.stats,
+          outputSize: formatSize(safeOutput.outputBytes),
+        },
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "get_active_tab_images",
+    label: "List active browser tab images",
+    description:
+      "List images in the active Chrome tab with frame/index selectors, alt text, captions, sanitized source URLs, dimensions, and page positions. " +
+      "Use get_active_tab_image with the returned frameId and index to inspect an image.",
+    promptSnippet: "List images embedded in the active Chrome tab",
+    promptGuidelines: [
+      "Use get_active_tab_images when important instructions, diagrams, or code may be embedded in page images rather than HTML text.",
+    ],
+    parameters: Type.Object({}, { additionalProperties: false }),
+    async execute(_toolCallId, _params, signal) {
+      const data = await callBridge("/get_active_tab_images", signal);
+      const images = Array.isArray(data.images)
+        ? data.images.filter((value): value is JsonObject => !!value && typeof value === "object" && !Array.isArray(value))
+        : [];
+      const lines = [
+        `[browser-tab] ${oneLine(data.title, 500) || "(untitled)"}`,
+        `[url] ${oneLine(data.url, 2_000) || "(unknown)"}`,
+        `[images] returned ${images.length} of ${optionalNumber(data.imageCount) ?? images.length}`,
+        "",
+      ];
+
+      for (const image of images) {
+        const frameId = optionalNumber(image.frameId) ?? 0;
+        const index = optionalNumber(image.index) ?? 0;
+        const natural = `${optionalNumber(image.naturalWidth) ?? 0}x${optionalNumber(image.naturalHeight) ?? 0}`;
+        const display = `${optionalNumber(image.displayWidth) ?? 0}x${optionalNumber(image.displayHeight) ?? 0}`;
+        const position = `${optionalNumber(image.pageX) ?? 0},${optionalNumber(image.pageY) ?? 0}`;
+        const label = oneLine(image.alt, 240) || oneLine(image.caption, 240) || oneLine(image.title, 240) || "(unlabelled)";
+        const source = oneLine(image.src, 600) || "(no source)";
+        lines.push(
+          `[image frameId=${frameId} index=${index}] ${label} | natural=${natural} display=${display} page=${position} visible=${image.visible === true} inViewport=${image.inViewport === true}`,
+          `  src: ${source}`,
+        );
+      }
+
+      if (data.truncated === true) lines.push("", "[image inventory truncated by the Chrome extension]");
+      const output = truncateHead(lines.join("\n"), {
+        maxLines: TOOL_OUTPUT_MAX_LINES,
+        maxBytes: TOOL_OUTPUT_MAX_BYTES,
+      });
+      return {
+        content: [{ type: "text", text: output.content }],
+        details: {
+          url: typeof data.url === "string" ? data.url : undefined,
+          title: typeof data.title === "string" ? data.title : undefined,
+          imageCount: optionalNumber(data.imageCount),
+          returnedImageCount: images.length,
+          truncated: data.truncated === true || output.truncated,
+        },
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "get_active_tab_image",
+    label: "Read active browser tab image",
+    description:
+      "Fetch one image embedded in the active Chrome tab and return it as an image attachment. " +
+      "Call get_active_tab_images first and pass its frameId and index. Images are limited to 12MB and PNG/JPEG/WebP/GIF.",
+    promptSnippet: "Inspect a selected image embedded in the active Chrome tab",
+    promptGuidelines: [
+      "Use get_active_tab_image after get_active_tab_images when page instructions or code are shown only in an image.",
+    ],
+    parameters: Type.Object(
+      {
+        frameId: Type.Integer({ minimum: 0, description: "Frame identifier returned by get_active_tab_images." }),
+        index: Type.Integer({ minimum: 0, description: "Image index returned by get_active_tab_images." }),
+      },
+      { additionalProperties: false },
+    ),
+    async execute(_toolCallId, params, signal) {
+      const frameId = requiredNonNegativeInteger(params.frameId, "frameId");
+      const index = requiredNonNegativeInteger(params.index, "index");
+      const query = new URLSearchParams({ frameId: String(frameId), index: String(index) });
+      const data = await callBridge(`/get_active_tab_image?${query}`, signal);
+      const { imageData, mimeType } = requiredImagePayload(data);
+      const description = [
+        `[browser-image] frameId=${frameId} index=${index}`,
+        `[tab] ${oneLine(data.title, 500) || "(untitled)"}`,
+        `[alt] ${oneLine(data.alt, 1_000) || "(none)"}`,
+        `[dimensions] ${optionalNumber(data.width) ?? 0}x${optionalNumber(data.height) ?? 0}`,
+        `[size] ${formatSize(optionalNumber(data.byteLength) ?? Buffer.byteLength(imageData, "base64"))}`,
+      ].join("\n");
+      return {
+        content: [
+          { type: "text", text: description },
+          { type: "image", data: imageData, mimeType },
+        ],
+        details: {
+          url: typeof data.url === "string" ? data.url : undefined,
+          title: typeof data.title === "string" ? data.title : undefined,
+          frameId,
+          index,
+          mimeType,
+          byteLength: optionalNumber(data.byteLength),
+        },
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "capture_active_tab",
+    label: "Capture active browser tab",
+    description:
+      "Capture the currently visible area of the active Chrome tab as a PNG image. " +
+      "This is read-only and captures only the active tab viewport, not the full desktop or hidden page areas.",
+    promptSnippet: "Capture the visible viewport of the active Chrome tab",
+    promptGuidelines: [
+      "Use capture_active_tab when visual layout or a currently visible image cannot be understood from get_active_tab_text.",
+    ],
+    parameters: Type.Object({}, { additionalProperties: false }),
+    async execute(_toolCallId, _params, signal) {
+      const data = await callBridge("/capture_active_tab", signal);
+      const { imageData, mimeType } = requiredImagePayload(data);
+      const description = [
+        `[browser-screenshot] ${oneLine(data.title, 500) || "(untitled)"}`,
+        `[url] ${oneLine(data.url, 2_000) || "(unknown)"}`,
+        `[size] ${formatSize(optionalNumber(data.byteLength) ?? Buffer.byteLength(imageData, "base64"))}`,
+      ].join("\n");
+      return {
+        content: [
+          { type: "text", text: description },
+          { type: "image", data: imageData, mimeType },
+        ],
+        details: {
+          url: typeof data.url === "string" ? data.url : undefined,
+          title: typeof data.title === "string" ? data.title : undefined,
+          mimeType,
+          byteLength: optionalNumber(data.byteLength),
+        },
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "start_active_tab_network_capture",
+    label: "Start browser network capture",
+    description:
+      "Start an explicit in-memory Chrome DevTools Network capture for the currently active tab. " +
+      "Captures HTTP request/response metadata, request and textual response bodies, cookie metadata, SSE messages, and WebSocket frames. " +
+      "Chrome shows a debugging banner while capture is active. Existing captured data is replaced.",
+    promptSnippet: "Start explicit HTTP/SSE/WebSocket capture for the active Chrome tab",
+    promptGuidelines: [
+      "Use start_active_tab_network_capture before asking the user to perform the browser action whose request must be inspected.",
+    ],
+    parameters: Type.Object(
+      {
+        maxRequests: Type.Optional(
+          Type.Integer({ minimum: 10, maximum: 2_000, description: "Maximum retained requests. Default: 500." }),
+        ),
+        maxBodyBytes: Type.Optional(
+          Type.Integer({
+            minimum: 16 * 1024,
+            maximum: 2 * 1024 * 1024,
+            description: "Maximum captured bytes per request or textual response body. Default: 524288.",
+          }),
+        ),
+      },
+      { additionalProperties: false },
+    ),
+    async execute(_toolCallId, params, signal) {
+      const path = queryPath("/network/start", {
+        maxRequests: params.maxRequests,
+        maxBodyBytes: params.maxBodyBytes,
+      });
+      const data = await callBridge(path, signal, { method: "POST" });
+      return {
+        content: [
+          {
+            type: "text",
+            text: `${boundedJson(data)}\n\nCapture is active. Ask the user to submit the browser request, then call get_active_tab_network_requests.`,
+          },
+        ],
+        details: {
+          captureId: typeof data.captureId === "string" ? data.captureId : undefined,
+          active: data.active === true,
+          startedAt: typeof data.startedAt === "string" ? data.startedAt : undefined,
+        },
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "get_active_tab_network_capture_status",
+    label: "Browser network capture status",
+    description: "Return active-tab network capture state and retained request count.",
+    promptSnippet: "Check active Chrome tab network-capture state",
+    parameters: Type.Object({}, { additionalProperties: false }),
+    async execute(_toolCallId, _params, signal) {
+      const data = await callBridge("/network/status", signal);
+      return { content: [{ type: "text", text: boundedJson(data) }], details: data };
+    },
+  });
+
+  pi.registerTool({
+    name: "get_active_tab_network_requests",
+    label: "List browser network requests",
+    description:
+      "List bounded summaries of requests captured from the active Chrome tab, including method, sanitized URL, status, protocol, " +
+      "request/response format, body sizes, cookie counts, SSE/WebSocket item counts, and request ids for detailed inspection.",
+    promptSnippet: "List captured HTTP/SSE/WebSocket exchanges from the active Chrome tab",
+    promptGuidelines: [
+      "After the user performs a captured browser action, use get_active_tab_network_requests to identify the relevant exchange, then inspect it with get_active_tab_network_exchange.",
+    ],
+    parameters: Type.Object(
+      {
+        offset: Type.Optional(Type.Integer({ minimum: 0, description: "Filtered-list offset. Default: 0." })),
+        limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 500, description: "Maximum summaries. Default: 100." })),
+        urlContains: Type.Optional(Type.String({ description: "Case-insensitive URL substring filter." })),
+        method: Type.Optional(Type.String({ description: "Optional HTTP method filter, for example POST." })),
+      },
+      { additionalProperties: false },
+    ),
+    async execute(_toolCallId, params, signal) {
+      const path = queryPath("/network/requests", {
+        offset: params.offset,
+        limit: params.limit,
+        urlContains: params.urlContains,
+        method: params.method,
+      });
+      const data = await callBridge(path, signal);
+      return {
+        content: [{ type: "text", text: boundedJson(data) }],
+        details: {
+          captureId: typeof data.captureId === "string" ? data.captureId : undefined,
+          active: data.active === true,
+          filteredCount: optionalNumber(data.filteredCount),
+          returnedCount: optionalNumber(data.returnedCount),
+          nextOffset: optionalNumber(data.nextOffset),
+        },
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "get_active_tab_network_exchange",
+    label: "Inspect browser network exchange",
+    description:
+      "Inspect one captured browser exchange by id. Returns request method/URL/headers/body/cookies and response status/headers/body/MIME/protocol/timing/security, " +
+      "plus SSE messages or WebSocket frames. Output is bounded to 48KB. Sensitive values are redacted unless includeSensitive=true.",
+    promptSnippet: "Inspect one captured browser request and response in detail",
+    promptGuidelines: [
+      "Set get_active_tab_network_exchange includeSensitive=true only when the user explicitly asks to expose cookie values, authorization headers, tokens, or other credentials; otherwise keep redaction enabled.",
+    ],
+    parameters: Type.Object(
+      {
+        id: Type.String({ description: "Request id returned by get_active_tab_network_requests, for example req-12." }),
+        includeBodies: Type.Optional(
+          Type.Boolean({ description: "Include captured request/response bodies and stream payloads. Default: true." }),
+        ),
+        includeSensitive: Type.Optional(
+          Type.Boolean({
+            description: "Return raw cookie values, auth headers, sensitive URL parameters, and secret-like body fields. Default: false.",
+          }),
+        ),
+      },
+      { additionalProperties: false },
+    ),
+    async execute(_toolCallId, params, signal) {
+      const path = queryPath("/network/exchange", {
+        id: params.id,
+        includeBodies: params.includeBodies,
+        includeSensitive: params.includeSensitive,
+      });
+      const data = await callBridge(path, signal);
+      return {
+        content: [{ type: "text", text: boundedJson(data) }],
+        details: {
+          captureId:
+            data.capture && typeof data.capture === "object" && !Array.isArray(data.capture)
+              ? (data.capture as JsonObject).captureId
+              : undefined,
+          summary: data.summary,
+          sensitive: params.includeSensitive === true,
+        },
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "stop_active_tab_network_capture",
+    label: "Stop browser network capture",
+    description: "Stop Chrome DevTools network capture. Already captured exchanges remain available in memory until a new capture starts or the extension service worker is unloaded.",
+    promptSnippet: "Stop active Chrome tab network capture",
+    promptGuidelines: [
+      "Use stop_active_tab_network_capture after collecting the requested browser exchange so the Chrome debugger is not left attached.",
+    ],
+    parameters: Type.Object({}, { additionalProperties: false }),
+    async execute(_toolCallId, _params, signal) {
+      const data = await callBridge("/network/stop", signal, { method: "POST" });
+      return { content: [{ type: "text", text: boundedJson(data) }], details: data };
+    },
+  });
+
+  pi.registerTool({
+    name: "get_agent_access_status",
+    label: "Browser access status",
+    description: "Check whether the local browser bridge is reachable and the Chrome extension is connected and enabled.",
+    promptSnippet: "Diagnose local Chrome page-access connectivity",
+    parameters: Type.Object({}, { additionalProperties: false }),
+    async execute(_toolCallId, _params, signal) {
+      let status: JsonObject;
+
+      try {
+        const data = await callBridge("/status", signal);
+        status = {
+          bridgeReachable: true,
+          bridgeUrl: BRIDGE_HTTP_URL,
+          connected: data.connected === true,
+          enabled: data.enabled === true,
+        };
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        status = {
+          bridgeReachable: false,
+          bridgeUrl: BRIDGE_HTTP_URL,
+          connected: false,
+          enabled: false,
+          error: errorMessage(error),
+        };
+      }
+
+      return {
+        content: [{ type: "text", text: JSON.stringify(status, null, 2) }],
+        details: status,
+      };
+    },
+  });
+}
