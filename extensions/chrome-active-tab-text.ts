@@ -91,7 +91,7 @@ async function callBridge(
     }
     if (error instanceof TypeError) {
       throw new Error(
-        `Cannot reach the browser bridge at ${BRIDGE_HTTP_URL}. Start WorkPi/mcp-bridge with npm start.`,
+        `Cannot reach the browser bridge at ${BRIDGE_HTTP_URL}. Run npm run bridge:restart in C:/Users/Admin/IdeaProjects/ChromeExtensionsLibrary.`,
       );
     }
     throw error;
