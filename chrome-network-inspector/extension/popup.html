@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Agent Access</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        font-family: Inter, Arial, sans-serif;
+      }
+
+      body {
+        box-sizing: border-box;
+        margin: 0;
+        min-width: 330px;
+        padding: 14px;
+      }
+
+      .row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+      }
+
+      .title {
+        font-size: 15px;
+        font-weight: 700;
+      }
+
+      .status {
+        margin-top: 10px;
+        font-size: 12px;
+        font-weight: 600;
+      }
+
+      .status[data-enabled="true"] { color: #16803a; }
+      .network[data-active="true"] { color: #16803a; }
+      .bridge[data-state="connected"] { color: #16803a; }
+      .bridge[data-state="connecting"] { color: #b45309; }
+      .bridge[data-state="disconnected"] { color: #b42318; }
+
+      .bridge,
+      .hint,
+      .result,
+      .tab-url {
+        margin-top: 6px;
+        font-size: 12px;
+        line-height: 1.35;
+      }
+
+      .hint,
+      .tab-url {
+        opacity: 0.72;
+      }
+
+      .tab-card {
+        margin-top: 12px;
+        padding: 9px;
+        border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+        border-radius: 8px;
+      }
+
+      .tab-title {
+        overflow: hidden;
+        font-size: 12px;
+        font-weight: 600;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .tab-url {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      button {
+        width: 100%;
+        margin-top: 10px;
+        padding: 8px 10px;
+        border: 0;
+        border-radius: 7px;
+        background: #2f7cf6;
+        color: white;
+        cursor: pointer;
+        font-weight: 600;
+      }
+
+      button:disabled {
+        cursor: default;
+        opacity: 0.5;
+      }
+
+      button:focus-visible,
+      .switch input:focus-visible + .slider {
+        outline: 3px solid #79a9ff;
+        outline-offset: 2px;
+      }
+
+      .result {
+        min-height: 16px;
+      }
+
+      .switch {
+        position: relative;
+        display: inline-block;
+        flex: 0 0 auto;
+        width: 44px;
+        height: 24px;
+      }
+
+      .switch input {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        opacity: 0;
+      }
+
+      .slider {
+        position: absolute;
+        cursor: pointer;
+        inset: 0;
+        border-radius: 999px;
+        background-color: #888;
+        transition: 0.2s;
+      }
+
+      .slider::before {
+        position: absolute;
+        top: 3px;
+        left: 3px;
+        width: 18px;
+        height: 18px;
+        border-radius: 50%;
+        background-color: white;
+        content: "";
+        transition: 0.2s;
+      }
+
+      input:checked + .slider { background-color: #2f7cf6; }
+      input:checked + .slider::before { transform: translateX(20px); }
+    </style>
+  </head>
+  <body>
+    <div class="row">
+      <div class="title">Доступ к активной вкладке</div>
+      <label class="switch">
+        <input id="toggle" type="checkbox" aria-label="Разрешить агенту читать активную вкладку" />
+        <span class="slider" aria-hidden="true"></span>
+      </label>
+    </div>
+
+    <div id="status" class="status" aria-live="polite"></div>
+    <div id="bridge" class="bridge" aria-live="polite"></div>
+
+    <div class="tab-card">
+      <div id="tab-title" class="tab-title">Определение активной вкладки…</div>
+      <div id="tab-url" class="tab-url"></div>
+      <button id="test" type="button" disabled>Проверить чтение вкладки</button>
+      <div id="test-result" class="result" aria-live="polite"></div>
+      <button id="network-toggle" type="button" disabled>Начать запись сетевых запросов</button>
+      <div id="network-status" class="result network" aria-live="polite"></div>
+    </div>
+
+    <div class="hint">Текст извлекается только по запросу агента. Сетевая запись запускается отдельно и использует Chrome Debugger API. Cookie и заголовки авторизации передаются агенту только при явном запросе sensitive-режима.</div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

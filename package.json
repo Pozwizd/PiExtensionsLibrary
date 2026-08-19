@@ -1,11 +1,11 @@
 {
   "name": "@local/pi-extensions-library",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
-  "description": "Locally maintained pi extension library",
+  "description": "Local pi products, including the modular Chrome Active Tab Inspector",
   "keywords": ["pi-package"],
   "pi": {
-    "extensions": ["./extensions"]
+    "extensions": ["./chrome-network-inspector/index.ts"]
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
