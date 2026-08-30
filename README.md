@@ -21,7 +21,7 @@ chrome-network-inspector/
 Поток данных:
 
 ```text
-pi agent → pi extension → authenticated HTTP bridge → authenticated WebSocket → Chrome extension → selected tab
+pi session → pi extension → authenticated browser router → browserId-routed WebSocket → selected browser profile → selected tab
 ```
 
 Подробное описание: [`chrome-network-inspector/README.md`](chrome-network-inspector/README.md).
@@ -62,7 +62,7 @@ Load this directory through `chrome://extensions` → **Load unpacked**:
 C:\Users\Admin\IdeaProjects\PiExtensionsLibrary\chrome-network-inspector\extension
 ```
 
-Reload pi, вызовите `get_agent_access_status`, затем один раз вставьте токен из `~/.pi/agent/chrome-network-inspector/bridge-token` в popup расширения и включите agent access.
+Reload pi, вызовите `get_agent_access_status`, затем один раз вставьте токен из `~/.pi/agent/chrome-network-inspector/bridge-token` в popup каждого нужного браузерного профиля, задайте профилю понятное имя и включите agent access. Команда `/browser` выбирает профиль и вкладку отдельно для текущей pi-сессии.
 
 ## Add another extension
 

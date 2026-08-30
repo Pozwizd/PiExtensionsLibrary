@@ -579,7 +579,8 @@ async function startNetworkCaptureInternal(tab, options) {
     currentByCdpId: new Map(),
     pendingRequestExtras: new Map(),
     pendingResponseExtras: new Map(),
-    droppedRequests: 0
+    droppedRequests: 0,
+    ownerClientId: typeof options.ownerClientId === 'string' ? options.ownerClientId : ''
   };
   capture = session;
 
@@ -628,12 +629,22 @@ async function startNetworkCaptureInternal(tab, options) {
     await chrome.alarms.clear(CAPTURE_EXPIRY_ALARM).catch(() => {});
     throw new Error(session.detachReason || 'CAPTURE_START_CANCELLED');
   }
-  return networkCaptureStatus();
+  return networkCaptureStatus(options.ownerClientId);
+}
+
+function assertCaptureOwner(ownerClientId) {
+  const requestedOwner = typeof ownerClientId === 'string' ? ownerClientId.trim() : '';
+  if (requestedOwner && capture?.ownerClientId && capture.ownerClientId !== requestedOwner) {
+    throw new Error('NETWORK_CAPTURE_OWNED');
+  }
 }
 
 export async function startNetworkCapture(tab, options = {}) {
   if (!tab?.id) throw new Error('NO_ACTIVE_TAB');
-  if (capture?.active || capture?.starting) await stopNetworkCapture('replaced');
+  if (capture?.active || capture?.starting) {
+    assertCaptureOwner(options.ownerClientId);
+    await stopNetworkCapture('replaced', options.ownerClientId);
+  }
   if (captureStartPromise) await captureStartPromise.catch(() => {});
 
   const promise = startNetworkCaptureInternal(tab, options);
@@ -645,8 +656,9 @@ export async function startNetworkCapture(tab, options = {}) {
   }
 }
 
-export async function stopNetworkCapture(reason = 'manual') {
-  if (!capture) return networkCaptureStatus();
+export async function stopNetworkCapture(reason = 'manual', ownerClientId) {
+  if (!capture) return networkCaptureStatus(ownerClientId);
+  assertCaptureOwner(ownerClientId);
   const session = capture;
   if (session.active || session.starting || session.attached) {
     session.cancelled = true;
@@ -664,12 +676,24 @@ export async function stopNetworkCapture(reason = 'manual') {
       session.attached = false;
     }
   }
-  return networkCaptureStatus();
+  return networkCaptureStatus(ownerClientId);
 }
 
-export function networkCaptureStatus() {
+export function networkCaptureStatus(ownerClientId) {
   if (!capture) {
-    return { captureId: null, active: false, requestCount: 0, droppedRequests: 0 };
+    return { captureId: null, active: false, requestCount: 0, droppedRequests: 0, ownedByCurrentClient: false };
+  }
+  if (ownerClientId && capture.ownerClientId && capture.ownerClientId !== ownerClientId) {
+    return {
+      captureId: null,
+      active: capture.active,
+      starting: capture.starting === true,
+      expiresAt: capture.expiresAt,
+      requestCount: 0,
+      droppedRequests: 0,
+      owned: true,
+      ownedByCurrentClient: false
+    };
   }
   return {
     captureId: capture.id,
@@ -687,7 +711,9 @@ export function networkCaptureStatus() {
     requestCount: capture.records.length,
     droppedRequests: capture.droppedRequests,
     maxRequests: capture.maxRequests,
-    maxBodyBytes: capture.maxBodyBytes
+    maxBodyBytes: capture.maxBodyBytes,
+    owned: !!capture.ownerClientId,
+    ownedByCurrentClient: !!ownerClientId && capture.ownerClientId === ownerClientId
   };
 }
 
@@ -741,8 +767,9 @@ function recordSummary(record) {
   };
 }
 
-export function listNetworkRequests(options = {}) {
-  if (!capture) return { ...networkCaptureStatus(), requests: [], returnedCount: 0, nextOffset: undefined };
+export function listNetworkRequests(options = {}, ownerClientId) {
+  if (!capture) return { ...networkCaptureStatus(ownerClientId), requests: [], returnedCount: 0, nextOffset: undefined };
+  assertCaptureOwner(ownerClientId);
   const offset = clampInteger(options.offset, 0, 0, Number.MAX_SAFE_INTEGER);
   const limit = clampInteger(options.limit, 100, 1, 500);
   const filter = String(options.urlContains || '').toLowerCase();
@@ -754,7 +781,7 @@ export function listNetworkRequests(options = {}) {
   });
   const requests = filtered.slice(offset, offset + limit).map(recordSummary);
   return {
-    ...networkCaptureStatus(),
+    ...networkCaptureStatus(ownerClientId),
     filteredCount: filtered.length,
     offset,
     returnedCount: requests.length,
@@ -798,8 +825,9 @@ function sanitizeInitiator(initiator, includeSensitive) {
   };
 }
 
-export async function getNetworkExchange(id, options = {}) {
+export async function getNetworkExchange(id, options = {}, ownerClientId) {
   if (!capture) throw new Error('NO_NETWORK_CAPTURE');
+  assertCaptureOwner(ownerClientId);
   const record = capture.records.find((item) => item.id === id);
   if (!record) throw new Error('NETWORK_REQUEST_NOT_FOUND');
   const pendingBodies = [record.requestBodyPromise, record.responseBodyPromise].filter(Boolean);
@@ -826,7 +854,7 @@ export async function getNetworkExchange(id, options = {}) {
     : { text: undefined };
 
   return {
-    capture: networkCaptureStatus(),
+    capture: networkCaptureStatus(ownerClientId),
     warning: includeSensitive
       ? 'Sensitive mode is enabled: authentication headers, cookie values, URLs, and body fields are returned verbatim.'
       : 'Sensitive header and cookie values plus recognized secret fields are redacted. Set includeSensitive=true only with explicit user authorization.',

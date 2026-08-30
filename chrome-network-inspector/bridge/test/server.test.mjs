@@ -10,6 +10,8 @@ const SERVER_PATH = new URL('../server.mjs', import.meta.url);
 const TOKEN = 'test-token-'.padEnd(64, 'a');
 const EXTENSION_ID = 'a'.repeat(32);
 const ORIGIN = `chrome-extension://${EXTENSION_ID}`;
+const BROWSER_A = '11111111-1111-4111-8111-111111111111:regular';
+const BROWSER_B = '22222222-2222-4222-8222-222222222222:regular';
 
 async function freePort() {
   const server = createServer();
@@ -72,7 +74,7 @@ function waitForWsClose(socket, timeoutMs = 3000) {
   });
 }
 
-test('bridge requires HTTP bearer auth and authenticates the extension WebSocket', async (t) => {
+test('bridge authenticates and routes multiple browser WebSockets independently', async (t) => {
   const wsPort = await freePort();
   const httpPort = await freePort();
   const child = spawn(process.execPath, [fileURLToPath(SERVER_PATH)], {
@@ -100,7 +102,7 @@ test('bridge requires HTTP bearer auth and authenticates the extension WebSocket
 
   const authorized = await fetch(statusUrl, { headers: authHeaders });
   assert.equal(authorized.status, 200);
-  assert.equal((await authorized.json()).bridgeProtocolVersion, 3);
+  assert.equal((await authorized.json()).bridgeProtocolVersion, 4);
 
   const wrongOrigin = new WebSocket(`ws://127.0.0.1:${wsPort}/extension`, { origin: 'https://example.com' });
   await once(wrongOrigin, 'open');
@@ -109,7 +111,13 @@ test('bridge requires HTTP bearer auth and authenticates the extension WebSocket
 
   const wrongToken = new WebSocket(`ws://127.0.0.1:${wsPort}/extension`, { origin: ORIGIN });
   await once(wrongToken, 'open');
-  wrongToken.send(JSON.stringify({ type: 'AUTH', token: 'x'.repeat(64), extensionId: EXTENSION_ID }));
+  wrongToken.send(JSON.stringify({
+    type: 'AUTH',
+    token: 'x'.repeat(64),
+    extensionId: EXTENSION_ID,
+    protocolVersion: 4,
+    browser: { browserId: BROWSER_A, label: 'Browser A', product: 'Chrome', context: 'regular' },
+  }));
   const authError = await waitForWsMessage(wrongToken, 'AUTH_ERROR');
   assert.equal(authError.error, 'AUTH_FAILED');
   assert.equal((await waitForWsClose(wrongToken)).code, 4003);
@@ -117,6 +125,9 @@ test('bridge requires HTTP bearer auth and authenticates the extension WebSocket
   const tabsResponsePromise = fetch(`http://127.0.0.1:${httpPort}/tabs`, { headers: authHeaders });
   await new Promise((resolve) => setTimeout(resolve, 75));
 
+  let receivedSelectedTabId;
+  let receivedClientId;
+  let receivedSnapshotClientId;
   const socket = new WebSocket(`ws://127.0.0.1:${wsPort}/extension`, { origin: ORIGIN });
   socket.on('message', (raw) => {
     const message = JSON.parse(String(raw));
@@ -128,17 +139,105 @@ test('bridge requires HTTP bearer auth and authenticates the extension WebSocket
         tabs: [{ tabId: 1, windowId: 1, title: 'Test tab', url: 'https://example.com/' }],
       }));
     }
+    if (message.type === 'GET_ACTIVE_TAB_IMAGES' && message.id) {
+      receivedSelectedTabId = message.tabId;
+      socket.send(JSON.stringify({ type: 'RESPONSE', id: message.id, ok: true, images: [], imageCount: 0 }));
+    }
+    if (message.type === 'GET_NETWORK_CAPTURE_STATUS' && message.id) {
+      receivedClientId = message.clientId;
+      socket.send(JSON.stringify({ type: 'RESPONSE', id: message.id, ok: true, active: false }));
+    }
+    if (message.type === 'GET_TAB_TEXT' && message.id) {
+      receivedSnapshotClientId = message.clientId;
+      socket.send(JSON.stringify({
+        type: 'RESPONSE', id: message.id, ok: true, snapshotId: 'snapshot-a', tabId: message.tabId,
+        text: 'page', sourceTextLength: 4, offset: 0,
+      }));
+    }
   });
   await once(socket, 'open');
   const authOkPromise = waitForWsMessage(socket, 'AUTH_OK');
-  socket.send(JSON.stringify({ type: 'AUTH', token: TOKEN, extensionId: EXTENSION_ID, version: 'test' }));
+  socket.send(JSON.stringify({
+    type: 'AUTH',
+    token: TOKEN,
+    extensionId: EXTENSION_ID,
+    version: 'test',
+    protocolVersion: 4,
+    browser: { browserId: BROWSER_A, label: 'Browser \u001b[31mA', product: 'Chrome', context: 'regular' },
+  }));
   const authOk = await authOkPromise;
-  assert.equal(authOk.protocolVersion, 3);
+  assert.equal(authOk.protocolVersion, 4);
+  assert.equal(authOk.browserId, BROWSER_A);
   socket.send(JSON.stringify({ type: 'STATE', enabled: true }));
 
   const tabsResponse = await tabsResponsePromise;
   assert.equal(tabsResponse.status, 200);
   assert.equal((await tabsResponse.json()).tabs[0].title, 'Test tab');
+
+  const socketB = new WebSocket(`ws://127.0.0.1:${wsPort}/extension`, { origin: ORIGIN });
+  socketB.on('message', (raw) => {
+    const message = JSON.parse(String(raw));
+    if (message.type === 'GET_TABS' && message.id) {
+      socketB.send(JSON.stringify({
+        type: 'RESPONSE',
+        id: message.id,
+        ok: true,
+        tabs: [{ tabId: 2, windowId: 2, title: 'Second browser tab', url: 'https://second.example/' }],
+      }));
+    }
+  });
+  await once(socketB, 'open');
+  const authOkBPromise = waitForWsMessage(socketB, 'AUTH_OK');
+  socketB.send(JSON.stringify({
+    type: 'AUTH',
+    token: TOKEN,
+    extensionId: EXTENSION_ID,
+    version: 'test',
+    protocolVersion: 4,
+    browser: { browserId: BROWSER_B, label: 'Browser B', product: 'Edge', context: 'regular' },
+  }));
+  await authOkBPromise;
+  socketB.send(JSON.stringify({ type: 'STATE', enabled: true }));
+
+  const browsersResponse = await fetch(`http://127.0.0.1:${httpPort}/browsers`, { headers: authHeaders });
+  assert.equal(browsersResponse.status, 200);
+  const browserPayload = await browsersResponse.json();
+  assert.deepEqual(browserPayload.browsers.map((item) => item.browserId).sort(), [BROWSER_A, BROWSER_B]);
+  assert.doesNotMatch(browserPayload.browsers.find((item) => item.browserId === BROWSER_A).label, /[\u0000-\u001f\u007f-\u009f]/);
+
+  const selectedText = await fetch(
+    `http://127.0.0.1:${httpPort}/tab/text?browserId=${encodeURIComponent(BROWSER_A)}&tabId=1`,
+    { headers: { ...authHeaders, 'x-pi-client-id': 'snapshot-session' } },
+  );
+  assert.equal(selectedText.status, 200);
+  assert.equal(receivedSnapshotClientId, 'snapshot-session');
+
+  const selectedImages = await fetch(
+    `http://127.0.0.1:${httpPort}/get_active_tab_images?browserId=${encodeURIComponent(BROWSER_A)}&tabId=77`,
+    { headers: authHeaders },
+  );
+  assert.equal(selectedImages.status, 200);
+  assert.equal(receivedSelectedTabId, 77);
+
+  const browserBTabs = await fetch(`http://127.0.0.1:${httpPort}/tabs?browserId=${encodeURIComponent(BROWSER_B)}`, { headers: authHeaders });
+  assert.equal(browserBTabs.status, 200);
+  assert.equal((await browserBTabs.json()).tabs[0].title, 'Second browser tab');
+
+  const missingClientId = await fetch(`http://127.0.0.1:${httpPort}/network/status?browserId=${encodeURIComponent(BROWSER_A)}`, { headers: authHeaders });
+  assert.equal(missingClientId.status, 400);
+  assert.equal((await missingClientId.json()).error, 'PI_CLIENT_ID_REQUIRED');
+
+  const captureStatus = await fetch(
+    `http://127.0.0.1:${httpPort}/network/status?browserId=${encodeURIComponent(BROWSER_A)}`,
+    { headers: { ...authHeaders, 'x-pi-client-id': 'pi-session-test' } },
+  );
+  assert.equal(captureStatus.status, 200);
+  assert.equal(receivedClientId, 'pi-session-test');
+
+  const ambiguousTabs = await fetch(`http://127.0.0.1:${httpPort}/tabs`, { headers: authHeaders });
+  assert.equal(ambiguousTabs.status, 503);
+  assert.equal((await ambiguousTabs.json()).error, 'BROWSER_SELECTION_REQUIRED');
+  assert.equal(socket.readyState, WebSocket.OPEN);
 
   const connectedDeadline = Date.now() + 2000;
   let connectedStatus;
@@ -150,5 +249,7 @@ test('bridge requires HTTP bearer auth and authenticates the extension WebSocket
   }
   assert.equal(connectedStatus?.connected, true, stderr);
   assert.equal(connectedStatus?.enabled, true, stderr);
+  assert.equal(connectedStatus?.browserCount, 2, stderr);
   socket.close();
+  socketB.close();
 });

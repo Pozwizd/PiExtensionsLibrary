@@ -11,6 +11,9 @@ const pairingTokenInput = document.getElementById('pairing-token');
 const pairingSaveButton = document.getElementById('pairing-save');
 const pairingClearButton = document.getElementById('pairing-clear');
 const pairingStatusEl = document.getElementById('pairing-status');
+const browserLabelInput = document.getElementById('browser-label');
+const browserLabelSaveButton = document.getElementById('browser-label-save');
+const browserIdentityEl = document.getElementById('browser-identity');
 
 let enabled = false;
 let activeTabSupported = false;
@@ -41,6 +44,12 @@ function setBridgeStatus(status) {
   bridgeEl.textContent = labels[state] || `Bridge: ${state}`;
   bridgeEl.dataset.state = state;
   bridgeEl.title = status?.lastError || '';
+}
+
+function renderBrowserIdentity(identity) {
+  browserLabelInput.value = identity?.label || '';
+  const shortId = typeof identity?.browserId === 'string' ? identity.browserId.slice(0, 8) : 'unknown';
+  browserIdentityEl.textContent = `${identity?.product || 'Chromium'} · ${identity?.context || 'regular'} · id ${shortId}`;
 }
 
 function renderPairing() {
@@ -114,24 +123,46 @@ async function refreshTab() {
 }
 
 async function init() {
-  const [access, pairing] = await Promise.all([
+  const [access, pairing, identity] = await Promise.all([
     send('GET_ENABLED'),
     send('GET_PAIRING_STATUS'),
+    send('GET_BROWSER_IDENTITY'),
     refreshBridge(),
     refreshTab(),
     refreshNetworkCapture()
   ]);
   if (!access?.ok) throw new Error(access?.error || 'Не удалось получить состояние');
   if (!pairing?.ok) throw new Error(pairing?.error || 'Не удалось получить pairing status');
+  if (!identity?.ok) throw new Error(identity?.error || 'Не удалось получить идентификатор браузера');
   enabled = !!access.enabled;
   paired = !!pairing.paired;
   renderPairing();
+  renderBrowserIdentity(identity);
   renderAccess();
   pollTimer = setInterval(() => {
     refreshBridge();
     refreshNetworkCapture();
   }, 1500);
 }
+
+browserLabelSaveButton.addEventListener('click', async () => {
+  browserLabelSaveButton.disabled = true;
+  browserIdentityEl.textContent = 'Сохранение имени…';
+  try {
+    const response = await send('SET_BROWSER_LABEL', { label: browserLabelInput.value });
+    if (!response?.ok) throw new Error(response?.error || 'Не удалось сохранить имя браузера');
+    renderBrowserIdentity(response);
+    await refreshBridge();
+  } catch (error) {
+    browserIdentityEl.textContent = `Ошибка: ${error?.message || String(error)}`;
+  } finally {
+    browserLabelSaveButton.disabled = false;
+  }
+});
+
+browserLabelInput.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') browserLabelSaveButton.click();
+});
 
 pairingSaveButton.addEventListener('click', async () => {
   const token = pairingTokenInput.value.trim();

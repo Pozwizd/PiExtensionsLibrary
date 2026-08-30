@@ -8,8 +8,10 @@ import {
   formatSize,
   truncateHead,
   type ExtensionAPI,
+  type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { oneLine } from "./display-utils.mjs";
 
 const DEFAULT_BRIDGE_HTTP_URL = "http://127.0.0.1:17374";
 const BRIDGE_HTTP_URL = process.env.CHROME_AGENT_BRIDGE_URL ?? DEFAULT_BRIDGE_HTTP_URL;
@@ -17,7 +19,7 @@ const REQUEST_TIMEOUT_MS = readPositiveInteger(process.env.CHROME_AGENT_BRIDGE_T
 const PAGE_TEXT_MAX_BYTES = 42 * 1024;
 const TOOL_OUTPUT_MAX_BYTES = 48 * 1024;
 const TOOL_OUTPUT_MAX_LINES = 2_000;
-const BRIDGE_PROTOCOL_VERSION = 3;
+const BRIDGE_PROTOCOL_VERSION = 4;
 const BRIDGE_START_TIMEOUT_MS = 6_000;
 const BRIDGE_SERVER_PATH = fileURLToPath(new URL("./bridge/server.mjs", import.meta.url));
 const BRIDGE_TOKEN_FILE =
@@ -30,6 +32,23 @@ let bridgeStartPromise: Promise<void> | undefined;
 let bridgeLastVerifiedAt = 0;
 
 type JsonObject = Record<string, unknown>;
+
+type BrowserDescriptor = {
+  browserId: string;
+  label: string;
+  product: string;
+  context: string;
+  connected: boolean;
+  enabled: boolean;
+};
+
+type BrowserSelection = {
+  browserId: string;
+  browserLabel: string;
+  tabId?: number;
+  tabTitle?: string;
+  windowId?: number;
+};
 
 function readPositiveInteger(value: string | undefined, fallback: number) {
   const parsed = Number(value);
@@ -168,7 +187,10 @@ function actionableBridgeError(message: string) {
   const guidance: Record<string, string> = {
     EXTENSION_NOT_CONNECTED:
       "Chrome extension did not reconnect within 10 seconds. Open its popup once to wake it, confirm pairing/access, and retry; the bridge itself does not need manual startup.",
-    EXTENSION_DISCONNECTED: "Chrome extension disconnected while reading the page. Re-enable it and retry.",
+    EXTENSION_DISCONNECTED: "The selected browser extension disconnected while processing the request. Re-enable it and retry.",
+    BROWSER_NOT_CONNECTED: "The browser selected for this pi session is no longer connected. Run /browser to choose another browser.",
+    BROWSER_SELECTION_REQUIRED: "Multiple browsers are connected. Run /browser in interactive mode or select a browserId explicitly.",
+    BROWSER_SELECTION_CANCELLED: "Browser selection was cancelled.",
     EXTENSION_TIMEOUT: "Chrome extension did not answer before the bridge timeout.",
     BRIDGE_AUTH_REQUIRED: "Browser bridge authentication is required. Pair the Chrome extension with the local token.",
     BRIDGE_AUTH_FAILED: "Browser bridge rejected the pairing token. Update the token in the Chrome extension popup.",
@@ -177,10 +199,14 @@ function actionableBridgeError(message: string) {
     NO_ACTIVE_TAB: "Chrome has no readable active tab.",
     NO_READABLE_ACTIVE_TAB: "The focused surface is an AWS helper page and no safe AWS Console tab was found in that window.",
     UNSUPPORTED_PAGE: "The selected tab is restricted and cannot be read (for example, a chrome:// page).",
-    TAB_NOT_FOUND: "The selected Chrome tab no longer exists.",
+    TAB_NOT_FOUND: "The selected browser tab no longer exists. Run /browser to choose another tab.",
+    SELECTED_TAB_NOT_ACTIVE: "The selected background tab cannot be captured as a screenshot. Activate it in its browser window or run /browser and follow the active tab.",
+    NETWORK_CAPTURE_OWNED: "This browser capture belongs to another pi session. Stop it from that session, wait for its TTL, or start a capture in another browser profile.",
+    PI_CLIENT_ID_REQUIRED: "The bridge requires a pi session identity for network capture operations.",
     INVALID_TAB_ID: "Chrome tabId must be a non-negative integer.",
     SNAPSHOT_EXPIRED: "The browser snapshot expired. Read the tab again without snapshotId to create a new snapshot.",
-    SNAPSHOT_TAB_MISMATCH: "The snapshot belongs to a different Chrome tab.",
+    SNAPSHOT_TAB_MISMATCH: "The snapshot belongs to a different browser tab.",
+    SNAPSHOT_NOT_OWNED: "The browser snapshot belongs to another pi process/session. Create a new snapshot in this session.",
   };
 
   return guidance[message] ?? message;
@@ -189,7 +215,7 @@ function actionableBridgeError(message: string) {
 async function callBridge(
   path: string,
   signal?: AbortSignal,
-  options: { method?: "GET" | "POST" } = {},
+  options: { method?: "GET" | "POST"; browserId?: string; clientId?: string } = {},
 ): Promise<JsonObject> {
   const controller = new AbortController();
   let timedOut = false;
@@ -203,9 +229,13 @@ async function callBridge(
   try {
     await ensureBridgeRunning(signal);
     const token = await getBridgeToken();
-    const response = await fetch(bridgeUrl(path), {
+    const targetUrl = bridgeUrl(path);
+    if (options.browserId) targetUrl.searchParams.set("browserId", options.browserId);
+    const headers: Record<string, string> = { accept: "application/json", authorization: `Bearer ${token}` };
+    if (options.clientId) headers["x-pi-client-id"] = options.clientId;
+    const response = await fetch(targetUrl, {
       method: options.method ?? "GET",
-      headers: { accept: "application/json", authorization: `Bearer ${token}` },
+      headers,
       signal: controller.signal,
     });
     const body = await response.text();
@@ -269,12 +299,6 @@ function requiredImagePayload(data: JsonObject) {
   return { imageData, mimeType };
 }
 
-function oneLine(value: unknown, maxLength: number) {
-  if (typeof value !== "string") return "";
-  const normalized = value.replace(/\s+/g, " ").trim();
-  return normalized.length > maxLength ? `${normalized.slice(0, maxLength - 1)}…` : normalized;
-}
-
 function utf8Prefix(value: string, maxBytes: number) {
   const bytes = Buffer.from(value, "utf8");
   if (bytes.length <= maxBytes) return value;
@@ -292,6 +316,14 @@ function boundedJson(value: unknown) {
   });
   if (!output.firstLineExceedsLimit) return output.content;
   return `${utf8Prefix(raw, TOOL_OUTPUT_MAX_BYTES - 100)}\n[output truncated at ${formatSize(TOOL_OUTPUT_MAX_BYTES)}]`;
+}
+
+function appendPathQuery(path: string, values: Record<string, string | number | boolean | undefined>) {
+  const url = new URL(path, "http://bridge.local");
+  for (const [key, value] of Object.entries(values)) {
+    if (value !== undefined && value !== "") url.searchParams.set(key, String(value));
+  }
+  return `${url.pathname}${url.search}`;
 }
 
 function queryPath(path: string, values: Record<string, string | number | boolean | undefined>) {
@@ -331,6 +363,7 @@ function tabTextToolResult(data: JsonObject) {
 
   const header = [
     `[browser-tab] ${oneLine(data.title, 500) || "(untitled)"}`,
+    `[browser-id] ${oneLine(data.browserId, 100) || "unknown"}`,
     `[tab-id] ${optionalNumber(data.tabId) ?? "unknown"}`,
     `[snapshot-id] ${oneLine(data.snapshotId, 200) || "unknown"}`,
     `[url] ${oneLine(data.url, 2_000) || "(unknown)"}`,
@@ -357,6 +390,7 @@ function tabTextToolResult(data: JsonObject) {
   return {
     content: [{ type: "text" as const, text: safeOutput.content }],
     details: {
+      browserId: typeof data.browserId === "string" ? data.browserId : undefined,
       snapshotId: typeof data.snapshotId === "string" ? data.snapshotId : undefined,
       tabId: optionalNumber(data.tabId),
       windowId: optionalNumber(data.windowId),
@@ -385,17 +419,254 @@ function tabTextToolResult(data: JsonObject) {
 }
 
 export default function chromeActiveTabText(pi: ExtensionAPI) {
+  const CONTEXT_ENTRY_TYPE = "chrome-browser-context-v1";
+  let selectedContext: BrowserSelection | undefined;
+  let clientId = randomBytes(16).toString("hex");
+  let selectionPromise: Promise<BrowserSelection> | undefined;
+
+  function setBrowserStatus(ctx: ExtensionContext) {
+    if (!ctx.hasUI) return;
+    if (!selectedContext) {
+      ctx.ui.setStatus("chrome-browser", ctx.ui.theme.fg("dim", "browser: auto"));
+      return;
+    }
+    const tab = selectedContext.tabTitle ? ` › ${oneLine(selectedContext.tabTitle, 32)}` : " › active tab";
+    ctx.ui.setStatus(
+      "chrome-browser",
+      ctx.ui.theme.fg("accent", `browser: ${oneLine(selectedContext.browserLabel, 28)}${tab}`),
+    );
+  }
+
+  function parseBrowsers(data: JsonObject): BrowserDescriptor[] {
+    if (!Array.isArray(data.browsers)) return [];
+    return data.browsers
+      .filter((value): value is JsonObject => !!value && typeof value === "object" && !Array.isArray(value))
+      .map((value) => ({
+        browserId: typeof value.browserId === "string" ? value.browserId : "",
+        label: oneLine(value.label, 100) || "Chromium",
+        product: oneLine(value.product, 40) || "Chromium",
+        context: value.context === "incognito" ? "incognito" : "regular",
+        connected: value.connected === true,
+        enabled: value.enabled === true,
+      }))
+      .filter((browser) => !!browser.browserId && browser.connected);
+  }
+
+  async function getBrowsers(signal?: AbortSignal) {
+    return parseBrowsers(await callBridge("/browsers", signal, { clientId }));
+  }
+
+  async function storeSelection(selection: BrowserSelection, ctx: ExtensionContext, persist: boolean) {
+    selectedContext = selection;
+    if (persist) pi.appendEntry(CONTEXT_ENTRY_TYPE, selection);
+    setBrowserStatus(ctx);
+    return selection;
+  }
+
+  async function selectExplicitContext(
+    browserId: string,
+    tabId: number | undefined,
+    ctx: ExtensionContext,
+    signal?: AbortSignal,
+  ) {
+    const browsers = await getBrowsers(signal);
+    const browser = browsers.find((item) => item.browserId === browserId);
+    if (!browser) throw new Error("BROWSER_NOT_CONNECTED");
+    if (!browser.enabled) throw new Error("ACCESS_DISABLED");
+    if (tabId === undefined) {
+      return storeSelection({ browserId: browser.browserId, browserLabel: browser.label }, ctx, true);
+    }
+
+    const data = await callBridge("/tabs", signal, { browserId: browser.browserId, clientId });
+    const tabs = Array.isArray(data.tabs)
+      ? data.tabs.filter((value): value is JsonObject => !!value && typeof value === "object" && !Array.isArray(value))
+      : [];
+    const tab = tabs.find((item) => optionalNumber(item.tabId) === tabId);
+    if (!tab) throw new Error("TAB_NOT_FOUND");
+    return storeSelection(
+      {
+        browserId: browser.browserId,
+        browserLabel: browser.label,
+        tabId,
+        tabTitle: oneLine(tab.title, 200),
+        windowId: optionalNumber(tab.windowId),
+      },
+      ctx,
+      true,
+    );
+  }
+
+  async function chooseBrowserContext(ctx: ExtensionContext, signal?: AbortSignal, force = false): Promise<BrowserSelection> {
+    if (selectionPromise) return selectionPromise;
+    const promise = (async () => {
+      const browsers = await getBrowsers(signal);
+      if (browsers.length === 0) throw new Error("EXTENSION_NOT_CONNECTED");
+
+      if (!force && selectedContext) {
+        const selectedBrowser = browsers.find((browser) => browser.browserId === selectedContext?.browserId);
+        if (!selectedBrowser) throw new Error("BROWSER_NOT_CONNECTED");
+        if (!selectedBrowser.enabled) throw new Error("ACCESS_DISABLED");
+        selectedContext.browserLabel = selectedBrowser.label;
+        setBrowserStatus(ctx);
+        return selectedContext;
+      }
+
+      const enabledBrowsers = browsers.filter((browser) => browser.enabled);
+      if (enabledBrowsers.length === 0) throw new Error("ACCESS_DISABLED");
+      if (!force && enabledBrowsers.length === 1) {
+        return storeSelection(
+          { browserId: enabledBrowsers[0].browserId, browserLabel: enabledBrowsers[0].label },
+          ctx,
+          false,
+        );
+      }
+      if (!ctx.hasUI || ctx.mode !== "tui") throw new Error("BROWSER_SELECTION_REQUIRED");
+
+      const browserOptions = enabledBrowsers.map((browser) =>
+        `${browser.label} · ${browser.product}${browser.context === "incognito" ? " · incognito" : ""} · ${browser.browserId.slice(0, 8)}`,
+      );
+      const browserChoice = await ctx.ui.select("Выберите браузерный профиль", browserOptions);
+      if (!browserChoice) throw new Error("BROWSER_SELECTION_CANCELLED");
+      const browser = enabledBrowsers[browserOptions.indexOf(browserChoice)];
+      if (!browser) throw new Error("BROWSER_SELECTION_CANCELLED");
+
+      const tabData = await callBridge("/tabs", signal, { browserId: browser.browserId, clientId });
+      const tabs = Array.isArray(tabData.tabs)
+        ? tabData.tabs.filter((value): value is JsonObject => !!value && typeof value === "object" && !Array.isArray(value))
+        : [];
+      const followActive = "Активная вкладка — следовать фокусу браузера";
+      const tabOptions = [
+        followActive,
+        ...tabs.map((tab) => {
+          const title = oneLine(tab.title, 90) || "(без заголовка)";
+          const active = tab.active === true ? "● " : "";
+          return `${active}${title} · window ${optionalNumber(tab.windowId) ?? "?"} · tab ${optionalNumber(tab.tabId) ?? "?"}`;
+        }),
+      ];
+      const tabChoice = await ctx.ui.select(`Выберите вкладку · ${browser.label}`, tabOptions);
+      if (!tabChoice) throw new Error("BROWSER_SELECTION_CANCELLED");
+      if (tabChoice === followActive) {
+        return storeSelection({ browserId: browser.browserId, browserLabel: browser.label }, ctx, true);
+      }
+      const tab = tabs[tabOptions.indexOf(tabChoice) - 1];
+      if (!tab) throw new Error("BROWSER_SELECTION_CANCELLED");
+      return storeSelection(
+        {
+          browserId: browser.browserId,
+          browserLabel: browser.label,
+          tabId: optionalNumber(tab.tabId),
+          tabTitle: oneLine(tab.title, 200),
+          windowId: optionalNumber(tab.windowId),
+        },
+        ctx,
+        true,
+      );
+    })();
+    selectionPromise = promise;
+    try {
+      return await promise;
+    } finally {
+      if (selectionPromise === promise) selectionPromise = undefined;
+    }
+  }
+
+  async function callSelectedBrowser(
+    path: string,
+    signal: AbortSignal | undefined,
+    ctx: ExtensionContext,
+    options: { method?: "GET" | "POST"; useSelectedTab?: boolean } = {},
+  ) {
+    const selection = await chooseBrowserContext(ctx, signal);
+    const targetedPath = options.useSelectedTab && selection.tabId !== undefined
+      ? appendPathQuery(path, { tabId: selection.tabId })
+      : path;
+    return callBridge(targetedPath, signal, {
+      method: options.method,
+      browserId: selection.browserId,
+      clientId,
+    });
+  }
+
+  function restoreSelection(ctx: ExtensionContext) {
+    selectedContext = undefined;
+    for (const entry of ctx.sessionManager.getBranch()) {
+      if (entry.type !== "custom" || entry.customType !== CONTEXT_ENTRY_TYPE || !entry.data || typeof entry.data !== "object") continue;
+      const data = entry.data as Record<string, unknown>;
+      if (typeof data.browserId !== "string" || typeof data.browserLabel !== "string") continue;
+      selectedContext = {
+        browserId: data.browserId,
+        browserLabel: data.browserLabel,
+        tabId: optionalNumber(data.tabId),
+        tabTitle: typeof data.tabTitle === "string" ? data.tabTitle : undefined,
+        windowId: optionalNumber(data.windowId),
+      };
+    }
+    setBrowserStatus(ctx);
+  }
+
+  pi.registerCommand("browser", {
+    description: "Выбрать браузер и вкладку: /browser или /browser <browserId> [tabId]",
+    handler: async (args, ctx) => {
+      try {
+        const parts = args.trim().split(/\s+/).filter(Boolean);
+        if (parts.length > 0) {
+          const tabId = parts[1] === undefined ? undefined : requiredNonNegativeInteger(Number(parts[1]), "tabId");
+          await selectExplicitContext(parts[0], tabId, ctx);
+        } else {
+          await chooseBrowserContext(ctx, undefined, true);
+        }
+      } catch (error) {
+        if (errorMessage(error) !== "BROWSER_SELECTION_CANCELLED") {
+          ctx.ui.notify(actionableBridgeError(errorMessage(error)), "error");
+        }
+      }
+    },
+  });
+
+  pi.registerTool({
+    name: "select_browser_context",
+    label: "Select browser context",
+    description:
+      "Select a connected browser profile by browserId and optionally pin one of its tabIds for this pi session. " +
+      "Use get_agent_access_status to discover browserIds and list_browser_tabs after selecting a browser to discover tabIds.",
+    promptSnippet: "Select the browser profile and optional tab used by browser tools",
+    promptGuidelines: [
+      "Use select_browser_context when multiple browsers are connected and interactive /browser selection is unavailable.",
+    ],
+    parameters: Type.Object(
+      {
+        browserId: Type.String({ minLength: 1, maxLength: 100, description: "Browser id returned by get_agent_access_status." }),
+        tabId: Type.Optional(Type.Integer({ minimum: 0, description: "Optional tab id in that browser. Omit to follow its active tab." })),
+      },
+      { additionalProperties: false },
+    ),
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      const selection = await selectExplicitContext(params.browserId, params.tabId, ctx, signal);
+      return {
+        content: [{ type: "text", text: `Selected browser context: ${selection.browserLabel}${selection.tabTitle ? ` › ${selection.tabTitle}` : " › active tab"}` }],
+        details: selection,
+      };
+    },
+  });
+
   pi.on("session_start", (_event, ctx) => {
+    const sessionId = ctx.sessionManager.getSessionId?.() || randomBytes(16).toString("hex");
+    clientId = `${process.pid}:${sessionId}`;
+    restoreSelection(ctx);
     void ensureBridgeRunning().catch((error) => {
       if (ctx.hasUI) ctx.ui.notify(`Chrome bridge auto-start failed: ${errorMessage(error)}`, "warning");
     });
+  });
+
+  pi.on("session_tree", (_event, ctx) => {
+    restoreSelection(ctx);
   });
 
   pi.registerTool({
     name: "get_active_tab_text",
     label: "Read active browser tab",
     description:
-      "Read an accessibility-style text outline from the active Chrome tab. Output is bounded to 48KB. " +
+      "Read an accessibility-style text outline from the selected browser context. Output is bounded to 48KB. " +
       "Use offset to continue when nextOffset is returned.",
     promptSnippet: "Read the visible structure and text of the active Chrome tab",
     promptGuidelines: [
@@ -419,13 +690,13 @@ export default function chromeActiveTabText(pi: ExtensionAPI) {
       },
       { additionalProperties: false },
     ),
-    async execute(_toolCallId, params, signal) {
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const path = queryPath("/tab/text", {
         offset: params.offset ?? 0,
         maxChars: params.maxChars ?? 40_000,
         snapshotId: params.snapshotId,
       });
-      return tabTextToolResult(await callBridge(path, signal));
+      return tabTextToolResult(await callSelectedBrowser(path, signal, ctx, { useSelectedTab: true }));
     },
   });
 
@@ -433,19 +704,24 @@ export default function chromeActiveTabText(pi: ExtensionAPI) {
     name: "list_browser_tabs",
     label: "List readable browser tabs",
     description:
-      "List readable Chrome tabs with stable tab ids, window ids, sanitized URLs, titles, and active/discarded state. " +
+      "List readable tabs in the selected browser profile with stable tab ids, window ids, sanitized URLs, titles, and active/discarded state. " +
       "Use get_browser_tab_text with a returned tabId to read a specific tab without changing Chrome focus.",
     promptSnippet: "List readable Chrome tabs before inspecting a non-active tab",
     promptGuidelines: [
       "Use list_browser_tabs when the user asks about a Chrome tab that may not currently be active.",
     ],
     parameters: Type.Object({}, { additionalProperties: false }),
-    async execute(_toolCallId, _params, signal) {
-      const data = await callBridge("/tabs", signal);
+    async execute(_toolCallId, _params, signal, _onUpdate, ctx) {
+      const data = await callSelectedBrowser("/tabs", signal, ctx);
       const tabs = Array.isArray(data.tabs)
         ? data.tabs.filter((value): value is JsonObject => !!value && typeof value === "object" && !Array.isArray(value))
         : [];
-      const lines = [`[browser-tabs] ${tabs.length} readable tab(s)`, ""];
+      const lines = [
+        `[browser] ${selectedContext?.browserLabel || oneLine(data.browserId, 100) || "unknown"}`,
+        `[browser-id] ${oneLine(data.browserId, 100) || selectedContext?.browserId || "unknown"}`,
+        `[browser-tabs] ${tabs.length} readable tab(s)`,
+        "",
+      ];
       for (const tab of tabs) {
         const states = [
           tab.active === true ? "active" : "background",
@@ -464,7 +740,11 @@ export default function chromeActiveTabText(pi: ExtensionAPI) {
       });
       return {
         content: [{ type: "text", text: output.content }],
-        details: { tabCount: tabs.length, truncated: output.truncated },
+        details: {
+          browserId: typeof data.browserId === "string" ? data.browserId : selectedContext?.browserId,
+          tabCount: tabs.length,
+          truncated: output.truncated,
+        },
       };
     },
   });
@@ -473,7 +753,7 @@ export default function chromeActiveTabText(pi: ExtensionAPI) {
     name: "get_browser_tab_text",
     label: "Read selected browser tab",
     description:
-      "Read an accessibility-style text snapshot from a specific readable Chrome tab. Returns a short-lived snapshotId for stable pagination. " +
+      "Read an accessibility-style text snapshot from a specific tab in the selected browser profile. Returns a short-lived snapshotId for stable pagination. " +
       "Use offset with the same snapshotId to continue without re-reading a changing page.",
     promptSnippet: "Read a specific Chrome tab by tabId using a stable short-lived snapshot",
     promptGuidelines: [
@@ -497,14 +777,14 @@ export default function chromeActiveTabText(pi: ExtensionAPI) {
       },
       { additionalProperties: false },
     ),
-    async execute(_toolCallId, params, signal) {
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const path = queryPath("/tab/text", {
         tabId: requiredNonNegativeInteger(params.tabId, "tabId"),
         offset: params.offset ?? 0,
         maxChars: params.maxChars ?? 40_000,
         snapshotId: params.snapshotId,
       });
-      return tabTextToolResult(await callBridge(path, signal));
+      return tabTextToolResult(await callSelectedBrowser(path, signal, ctx));
     },
   });
 
@@ -519,8 +799,8 @@ export default function chromeActiveTabText(pi: ExtensionAPI) {
       "Use get_active_tab_images when important instructions, diagrams, or code may be embedded in page images rather than HTML text.",
     ],
     parameters: Type.Object({}, { additionalProperties: false }),
-    async execute(_toolCallId, _params, signal) {
-      const data = await callBridge("/get_active_tab_images", signal);
+    async execute(_toolCallId, _params, signal, _onUpdate, ctx) {
+      const data = await callSelectedBrowser("/get_active_tab_images", signal, ctx, { useSelectedTab: true });
       const images = Array.isArray(data.images)
         ? data.images.filter((value): value is JsonObject => !!value && typeof value === "object" && !Array.isArray(value))
         : [];
@@ -580,11 +860,11 @@ export default function chromeActiveTabText(pi: ExtensionAPI) {
       },
       { additionalProperties: false },
     ),
-    async execute(_toolCallId, params, signal) {
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const frameId = requiredNonNegativeInteger(params.frameId, "frameId");
       const index = requiredNonNegativeInteger(params.index, "index");
       const query = new URLSearchParams({ frameId: String(frameId), index: String(index) });
-      const data = await callBridge(`/get_active_tab_image?${query}`, signal);
+      const data = await callSelectedBrowser(`/get_active_tab_image?${query}`, signal, ctx, { useSelectedTab: true });
       const { imageData, mimeType } = requiredImagePayload(data);
       const description = [
         `[browser-image] frameId=${frameId} index=${index}`,
@@ -621,8 +901,8 @@ export default function chromeActiveTabText(pi: ExtensionAPI) {
       "Use capture_active_tab when visual layout or a currently visible image cannot be understood from get_active_tab_text.",
     ],
     parameters: Type.Object({}, { additionalProperties: false }),
-    async execute(_toolCallId, _params, signal) {
-      const data = await callBridge("/capture_active_tab", signal);
+    async execute(_toolCallId, _params, signal, _onUpdate, ctx) {
+      const data = await callSelectedBrowser("/capture_active_tab", signal, ctx, { useSelectedTab: true });
       const { imageData, mimeType } = requiredImagePayload(data);
       const description = [
         `[browser-screenshot] ${oneLine(data.title, 500) || "(untitled)"}`,
@@ -678,13 +958,13 @@ export default function chromeActiveTabText(pi: ExtensionAPI) {
       },
       { additionalProperties: false },
     ),
-    async execute(_toolCallId, params, signal) {
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const path = queryPath("/network/start", {
         maxRequests: params.maxRequests,
         maxBodyBytes: params.maxBodyBytes,
         captureTtlMs: params.captureTtlMs,
       });
-      const data = await callBridge(path, signal, { method: "POST" });
+      const data = await callSelectedBrowser(path, signal, ctx, { method: "POST", useSelectedTab: true });
       return {
         content: [
           {
@@ -708,8 +988,8 @@ export default function chromeActiveTabText(pi: ExtensionAPI) {
     description: "Return active-tab network capture state and retained request count.",
     promptSnippet: "Check active Chrome tab network-capture state",
     parameters: Type.Object({}, { additionalProperties: false }),
-    async execute(_toolCallId, _params, signal) {
-      const data = await callBridge("/network/status", signal);
+    async execute(_toolCallId, _params, signal, _onUpdate, ctx) {
+      const data = await callSelectedBrowser("/network/status", signal, ctx);
       return { content: [{ type: "text", text: boundedJson(data) }], details: data };
     },
   });
@@ -733,14 +1013,14 @@ export default function chromeActiveTabText(pi: ExtensionAPI) {
       },
       { additionalProperties: false },
     ),
-    async execute(_toolCallId, params, signal) {
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const path = queryPath("/network/requests", {
         offset: params.offset,
         limit: params.limit,
         urlContains: params.urlContains,
         method: params.method,
       });
-      const data = await callBridge(path, signal);
+      const data = await callSelectedBrowser(path, signal, ctx);
       return {
         content: [{ type: "text", text: boundedJson(data) }],
         details: {
@@ -779,13 +1059,13 @@ export default function chromeActiveTabText(pi: ExtensionAPI) {
       },
       { additionalProperties: false },
     ),
-    async execute(_toolCallId, params, signal) {
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const path = queryPath("/network/exchange", {
         id: params.id,
         includeBodies: params.includeBodies,
         includeSensitive: params.includeSensitive,
       });
-      const data = await callBridge(path, signal);
+      const data = await callSelectedBrowser(path, signal, ctx);
       return {
         content: [{ type: "text", text: boundedJson(data) }],
         details: {
@@ -809,8 +1089,8 @@ export default function chromeActiveTabText(pi: ExtensionAPI) {
       "Use stop_active_tab_network_capture after collecting the requested browser exchange so the Chrome debugger is not left attached.",
     ],
     parameters: Type.Object({}, { additionalProperties: false }),
-    async execute(_toolCallId, _params, signal) {
-      const data = await callBridge("/network/stop", signal, { method: "POST" });
+    async execute(_toolCallId, _params, signal, _onUpdate, ctx) {
+      const data = await callSelectedBrowser("/network/stop", signal, ctx, { method: "POST" });
       return { content: [{ type: "text", text: boundedJson(data) }], details: data };
     },
   });
@@ -818,7 +1098,7 @@ export default function chromeActiveTabText(pi: ExtensionAPI) {
   pi.registerTool({
     name: "get_agent_access_status",
     label: "Browser access status",
-    description: "Check whether the local browser bridge is reachable and the Chrome extension is connected and enabled.",
+    description: "Check whether the local browser router is reachable and list connected browser profiles plus this pi session's selected context.",
     promptSnippet: "Diagnose local Chrome page-access connectivity",
     parameters: Type.Object({}, { additionalProperties: false }),
     async execute(_toolCallId, _params, signal) {
@@ -833,6 +1113,9 @@ export default function chromeActiveTabText(pi: ExtensionAPI) {
           autoStart: BRIDGE_AUTOSTART,
           connected: data.connected === true,
           enabled: data.enabled === true,
+          browserCount: optionalNumber(data.browserCount) ?? 0,
+          browsers: Array.isArray(data.browsers) ? data.browsers : [],
+          selectedContext,
         };
       } catch (error) {
         if (signal?.aborted) throw error;
@@ -843,6 +1126,9 @@ export default function chromeActiveTabText(pi: ExtensionAPI) {
           autoStart: BRIDGE_AUTOSTART,
           connected: false,
           enabled: false,
+          browserCount: 0,
+          browsers: [],
+          selectedContext,
           error: errorMessage(error),
         };
       }

@@ -81,12 +81,14 @@
       }
 
       button,
-      input[type="password"] {
+      input[type="password"],
+      input[type="text"] {
         box-sizing: border-box;
         width: 100%;
       }
 
-      input[type="password"] {
+      input[type="password"],
+      input[type="text"] {
         margin-top: 8px;
         padding: 8px 10px;
         border: 1px solid color-mix(in srgb, currentColor 25%, transparent);
@@ -180,6 +182,14 @@
       <button id="pairing-save" type="button">Сохранить pairing token</button>
       <button id="pairing-clear" type="button">Удалить pairing token</button>
       <div id="pairing-status" class="result" aria-live="polite"></div>
+    </div>
+
+    <div class="tab-card">
+      <div class="tab-title">Имя браузера в pi</div>
+      <div class="hint">Задайте различимое имя для этого профиля, например «Chrome — Работа».</div>
+      <input id="browser-label" type="text" maxlength="100" autocomplete="off" placeholder="Chrome — Работа" aria-label="Имя браузерного профиля" />
+      <button id="browser-label-save" type="button">Сохранить имя браузера</button>
+      <div id="browser-identity" class="result" aria-live="polite"></div>
     </div>
 
     <div class="tab-card">

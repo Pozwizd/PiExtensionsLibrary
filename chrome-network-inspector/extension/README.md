@@ -1,14 +1,15 @@
 # Agent Page + Network Inspector (Chrome MV3)
 
-Chrome extension для управляемого доступа pi-агента к активной вкладке.
+Chrome MV3 extension для управляемого доступа pi-агента к активной или явно выбранной вкладке. Каждый browser profile получает устойчивый `browserId` и может одновременно подключаться к общему локальному router.
 
 ## Возможности
 
 ### On-demand page inspection
 
 - accessibility-style outline видимого DOM и open Shadow DOM;
+- устойчивый browser identity и редактируемый label профиля;
 - список читаемых вкладок и чтение выбранной вкладки по `tabId`;
-- короткоживущие текстовые snapshots для стабильной пагинации;
+- короткоживущие текстовые snapshots с ownership и отдельной quota для каждого pi client;
 - headings, text, links, controls, tables, tree items и ARIA landmarks;
 - inventory изображений и получение выбранного PNG/JPEG/WebP/GIF;
 - PNG screenshot только видимой области активной вкладки;
@@ -29,7 +30,7 @@ Chrome extension для управляемого доступа pi-агента 
 - initiator stack;
 - автоматическое определение JSON/GraphQL/form/multipart/XML/text/SSE/binary формата.
 
-Capture хранится только в памяти. По умолчанию сохраняется до 500 exchanges и до 512 KiB на request/response body. Запись автоматически прекращается через 10 минут, при закрытии вкладки или смене origin.
+Capture хранится только в памяти. По умолчанию сохраняется до 500 exchanges и до 512 KiB на request/response body. Запись автоматически прекращается через 10 минут, при закрытии вкладки или смене origin. Capture закрепляется за `clientId` запустившей pi-сессии, поэтому параллельная сессия не может прочитать или остановить чужую запись.
 
 ## Установка
 
@@ -39,7 +40,8 @@ Capture хранится только в памяти. По умолчанию �
 4. Выберите эту папку.
 5. Сначала вызовите в pi `get_agent_access_status`, чтобы автоматически запустить bridge.
 6. Скопируйте `~/.pi/agent/chrome-network-inspector/bridge-token` в поле pairing popup.
-7. Сохраните pairing token и включите доступ.
+7. Задайте этому профилю понятное имя, сохраните pairing token и включите доступ.
+8. Повторите установку и pairing в остальных профилях Chrome/Edge/Chromium, которые должны появляться в `/browser`.
 
 Permission `debugger` необходим только для явно запущенной сетевой записи. Chrome показывает debugging banner до остановки записи.
 
@@ -48,12 +50,17 @@ Permission `debugger` необходим только для явно запущ
 - одноразовый pairing token для защищённого bridge;
 - общий ON/OFF доступ агента;
 - состояние bridge;
+- имя и короткий идентификатор browser profile;
 - проверка чтения текущей вкладки;
-- ручной start/stop network capture и число записанных запросов.
+- ручной локальный start/stop network capture и число записанных запросов.
+
+Capture, запущенный из popup, принадлежит локальному UI. Для последующего анализа из pi запускайте capture соответствующим browser tool, чтобы ownership закрепился за нужной pi-сессией.
 
 Выключение общего доступа автоматически останавливает network capture.
 
 ## Bridge protocol
+
+Protocol v4 передаёт в `AUTH` объект `browser` с `browserId`, label, product и context. Bridge хранит несколько таких подключений одновременно и маршрутизирует команды только в выбранный профиль. Запросы могут содержать `tabId`, чтобы работать с закреплённой фоновой вкладкой.
 
 Page operations:
 
@@ -77,7 +84,8 @@ Network operations:
 - Capture выключен по умолчанию и запускается отдельно.
 - Без sensitive-режима cookie values, authentication headers, secret-like URL/body fields и Set-Cookie скрываются; неподдерживаемые body fail closed и возвращают `bodyOmittedReason`.
 - Binary response bodies не извлекаются.
-- Bridge доступен только через loopback, проверяет pairing token и extension origin.
+- Bridge доступен только через loopback, проверяет pairing token, extension origin, protocol version и browser identity.
+- Capture ownership не раскрывает `clientId` другой pi-сессии.
 - Capture имеет TTL и останавливается при смене origin; после анализа его всё равно рекомендуется остановить явно.
 
 ## Известные ограничения

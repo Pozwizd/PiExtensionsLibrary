@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Agent Page Text Access",
-  "version": "0.8.0",
-  "description": "On-demand page inspection plus explicit active-tab HTTP, SSE, and WebSocket request/response capture for an external agent.",
+  "version": "0.9.0",
+  "description": "On-demand multi-browser page inspection plus isolated HTTP, SSE, and WebSocket request/response capture for a local agent.",
   "minimum_chrome_version": "116",
   "permissions": ["storage", "tabs", "scripting", "alarms", "debugger"],
   "host_permissions": ["<all_urls>"],

@@ -44,6 +44,7 @@ globalThis.chrome = {
 
 const {
   networkCaptureStatus,
+  listNetworkRequests,
   sanitizeBodyView,
   sanitizeHeaders,
   startNetworkCapture,
@@ -119,6 +120,26 @@ test('capture has an absolute TTL and stops on cross-origin navigation', async (
   assert.equal(networkCaptureStatus().active, false);
   assert.equal(networkCaptureStatus().detachReason, 'cross-origin-navigation');
   await stopNetworkCapture();
+});
+
+test('capture ownership prevents another pi client from replacing or reading an active capture', async () => {
+  currentTab = { id: 42, title: 'Test', url: 'https://example.com/start' };
+  await startNetworkCapture(currentTab, { captureTtlMs: 60_000, ownerClientId: 'pi-session-a' });
+  assert.equal(networkCaptureStatus('pi-session-a').ownedByCurrentClient, true);
+  assert.equal(networkCaptureStatus('pi-session-b').ownedByCurrentClient, false);
+  assert.equal(networkCaptureStatus('pi-session-b').captureId, null);
+  assert.equal(networkCaptureStatus('pi-session-b').requestCount, 0);
+  assert.throws(() => listNetworkRequests({}, 'pi-session-b'), /NETWORK_CAPTURE_OWNED/);
+  await assert.rejects(
+    startNetworkCapture(currentTab, { captureTtlMs: 60_000, ownerClientId: 'pi-session-b' }),
+    /NETWORK_CAPTURE_OWNED/,
+  );
+  await assert.rejects(stopNetworkCapture('manual', 'pi-session-b'), /NETWORK_CAPTURE_OWNED/);
+  await stopNetworkCapture('manual', 'pi-session-a');
+
+  await startNetworkCapture(currentTab, { captureTtlMs: 60_000, ownerClientId: 'pi-session-b' });
+  assert.equal(networkCaptureStatus('pi-session-b').ownedByCurrentClient, true);
+  await stopNetworkCapture('manual', 'pi-session-b');
 });
 
 test('navigation during deferred debugger attach cancels capture startup', async () => {

@@ -5,9 +5,12 @@ import {
   startNetworkCapture,
   stopNetworkCapture
 } from './network-capture.js';
+import { SnapshotStore } from './snapshot-store.js';
 
 const STORAGE_KEY = 'agentTextAccessEnabled';
 const PAIRING_TOKEN_KEY = 'agentBridgePairingToken';
+const BROWSER_INSTANCE_ID_KEY = 'agentBrowserInstanceId';
+const BROWSER_LABEL_KEY = 'agentBrowserLabel';
 const DEFAULT_ENABLED = false;
 
 const BRIDGE_WS_URL = 'ws://127.0.0.1:17373/extension';
@@ -16,7 +19,8 @@ const RECONNECT_BASE_MS = 1000;
 const RECONNECT_MAX_MS = 5000;
 const RECONNECT_ALARM = 'agentBridgeReconnect';
 const BRIDGE_AUTH_TIMEOUT_MS = 5000;
-const BRIDGE_PROTOCOL_VERSION = 3;
+const BRIDGE_PROTOCOL_VERSION = 4;
+const LOCAL_CAPTURE_OWNER = 'extension-ui';
 
 let bridgeSocket = null;
 let bridgeAuthenticated = false;
@@ -24,12 +28,19 @@ let bridgeConnectionState = 'disconnected';
 let lastBridgeError = null;
 let reconnectDelayMs = RECONNECT_BASE_MS;
 let reconnectTimer = null;
+let browserIdentityPromise = null;
 const extractionPromises = new Map();
-const textSnapshots = new Map();
 
 const TEXT_SNAPSHOT_TTL_MS = 2 * 60 * 1000;
-const MAX_TEXT_SNAPSHOTS = 4;
+const MAX_TEXT_SNAPSHOTS = 32;
+const MAX_TEXT_SNAPSHOTS_PER_CLIENT = 4;
 const MAX_SNAPSHOT_CHARS = 500000;
+const textSnapshots = new SnapshotStore({
+  ttlMs: TEXT_SNAPSHOT_TTL_MS,
+  maxTotal: MAX_TEXT_SNAPSHOTS,
+  maxPerClient: MAX_TEXT_SNAPSHOTS_PER_CLIENT,
+  defaultOwner: LOCAL_CAPTURE_OWNER
+});
 
 function ts() {
   return new Date().toISOString();
@@ -74,6 +85,55 @@ async function setPairingToken(value) {
   else await chrome.storage.local.remove(PAIRING_TOKEN_KEY);
   log('pairing token updated', { paired: !!token });
   return !!token;
+}
+
+function browserProduct() {
+  const userAgent = String(globalThis.navigator?.userAgent || '');
+  if (/Edg\//.test(userAgent)) return 'Edge';
+  if (/OPR\//.test(userAgent)) return 'Opera';
+  if (/Vivaldi\//.test(userAgent)) return 'Vivaldi';
+  if (/Chrome\//.test(userAgent)) return 'Chrome';
+  return 'Chromium';
+}
+
+async function getBrowserIdentity() {
+  if (browserIdentityPromise) return browserIdentityPromise;
+  const promise = (async () => {
+    const context = chrome.extension?.inIncognitoContext ? 'incognito' : 'regular';
+    const contextIdentityKey = `${BROWSER_INSTANCE_ID_KEY}:${context}`;
+    const stored = await chrome.storage.local.get([contextIdentityKey, BROWSER_INSTANCE_ID_KEY, BROWSER_LABEL_KEY]);
+    let instanceId = typeof stored[contextIdentityKey] === 'string' ? stored[contextIdentityKey].trim() : '';
+    if (!instanceId && context === 'regular' && typeof stored[BROWSER_INSTANCE_ID_KEY] === 'string') {
+      instanceId = stored[BROWSER_INSTANCE_ID_KEY].trim();
+    }
+    if (!/^[a-f\d-]{36}$/i.test(instanceId)) instanceId = crypto.randomUUID();
+    if (stored[contextIdentityKey] !== instanceId) {
+      await chrome.storage.local.set({ [contextIdentityKey]: instanceId });
+    }
+
+    const product = browserProduct();
+    const configuredLabel = typeof stored[BROWSER_LABEL_KEY] === 'string' ? stored[BROWSER_LABEL_KEY].trim() : '';
+    return {
+      browserId: `${instanceId}:${context}`,
+      installationId: instanceId,
+      context,
+      product,
+      label: configuredLabel.slice(0, 100) || `${product} — ${context === 'incognito' ? 'инкогнито' : 'основной профиль'}`
+    };
+  })();
+  browserIdentityPromise = promise;
+  try {
+    return await promise;
+  } finally {
+    if (browserIdentityPromise === promise) browserIdentityPromise = null;
+  }
+}
+
+async function setBrowserLabel(value) {
+  const label = String(value || '').replace(/[\u0000-\u001f\u007f-\u009f]/g, '').replace(/\s+/g, ' ').trim().slice(0, 100);
+  if (label) await chrome.storage.local.set({ [BROWSER_LABEL_KEY]: label });
+  else await chrome.storage.local.remove(BROWSER_LABEL_KEY);
+  return getBrowserIdentity();
 }
 
 function isUnsupportedUrl(url) {
@@ -721,8 +781,6 @@ async function extractActiveTabTextOnce(tabId) {
     stats: summarizeStats(usefulFrames)
   };
 
-  cacheTextSnapshot(payload);
-
   log(
     'extractActiveTabText done',
     payload.url,
@@ -735,26 +793,16 @@ async function extractActiveTabTextOnce(tabId) {
 }
 
 function cleanupTextSnapshots() {
-  const now = Date.now();
-  for (const [snapshotId, snapshot] of textSnapshots.entries()) {
-    if (snapshot.expiresAtMs <= now) textSnapshots.delete(snapshotId);
-  }
-  while (textSnapshots.size > MAX_TEXT_SNAPSHOTS) {
-    textSnapshots.delete(textSnapshots.keys().next().value);
-  }
+  textSnapshots.cleanup();
 }
 
-function cacheTextSnapshot(payload) {
-  cleanupTextSnapshots();
-  textSnapshots.set(payload.snapshotId, {
-    ...payload,
-    expiresAtMs: Date.now() + TEXT_SNAPSHOT_TTL_MS
-  });
-  cleanupTextSnapshots();
+function cacheTextSnapshot(payload, ownerClientId) {
+  textSnapshots.set(payload, ownerClientId);
 }
 
-async function extractActiveTabText(tabId) {
-  const key = tabId === undefined || tabId === null ? 'active' : `tab:${tabId}`;
+async function extractActiveTabText(tabId, ownerClientId = LOCAL_CAPTURE_OWNER) {
+  const tabKey = tabId === undefined || tabId === null ? 'active' : `tab:${tabId}`;
+  const key = `${ownerClientId}:${tabKey}`;
   const existing = extractionPromises.get(key);
   if (existing) {
     log('joining extraction already in progress', key);
@@ -782,15 +830,18 @@ async function readTabText(options = {}) {
     if (options.tabId !== undefined && Number(options.tabId) !== snapshot.tabId) {
       throw new Error('SNAPSHOT_TAB_MISMATCH');
     }
+    const ownerClientId = options.clientId || LOCAL_CAPTURE_OWNER;
+    if (snapshot.ownerClientId !== ownerClientId) throw new Error('SNAPSHOT_NOT_OWNED');
   } else {
-    snapshot = await extractActiveTabText(options.tabId);
+    snapshot = await extractActiveTabText(options.tabId, options.clientId || LOCAL_CAPTURE_OWNER);
+    cacheTextSnapshot(snapshot, options.clientId || LOCAL_CAPTURE_OWNER);
   }
 
   const offset = Math.min(Math.max(Number.isInteger(options.offset) ? options.offset : 0, 0), snapshot.text.length);
   const maxChars = Math.min(Math.max(Number.isInteger(options.maxChars) ? options.maxChars : 40000, 1000), 100000);
   const text = snapshot.text.slice(offset, offset + maxChars);
   const nextOffset = offset + text.length < snapshot.text.length ? offset + text.length : undefined;
-  const { expiresAtMs: _expiresAtMs, ...metadata } = snapshot;
+  const { expiresAtMs: _expiresAtMs, ownerClientId: _ownerClientId, ...metadata } = snapshot;
 
   return {
     ...metadata,
@@ -802,18 +853,22 @@ async function readTabText(options = {}) {
   };
 }
 
-async function requireReadableActiveTab() {
+async function requireReadableTab(tabId) {
   const enabled = await getEnabled();
   if (!enabled) throw new Error('ACCESS_DISABLED');
 
-  const tab = await getActiveTab();
+  const tab = tabId === undefined || tabId === null ? await getActiveTab() : await getReadableTab(tabId);
   if (!tab?.id) throw new Error('NO_ACTIVE_TAB');
   if (isUnsupportedUrl(tab.url)) throw new Error('UNSUPPORTED_PAGE');
   return tab;
 }
 
-async function extractActiveTabImages() {
-  const tab = await requireReadableActiveTab();
+async function requireReadableActiveTab() {
+  return requireReadableTab(undefined);
+}
+
+async function extractActiveTabImages(tabId) {
+  const tab = await requireReadableTab(tabId);
   const results = await chrome.scripting.executeScript({
     target: { tabId: tab.id, allFrames: true },
     func: () => {
@@ -909,8 +964,8 @@ function bytesToBase64(bytes) {
   return btoa(binary);
 }
 
-async function extractActiveTabImage(frameId, imageIndex) {
-  const tab = await requireReadableActiveTab();
+async function extractActiveTabImage(frameId, imageIndex, tabId) {
+  const tab = await requireReadableTab(tabId);
   if (!Number.isInteger(frameId) || frameId < 0 || !Number.isInteger(imageIndex) || imageIndex < 0) {
     throw new Error('INVALID_IMAGE_SELECTOR');
   }
@@ -960,8 +1015,9 @@ async function extractActiveTabImage(frameId, imageIndex) {
   };
 }
 
-async function captureActiveTab() {
-  const tab = await requireReadableActiveTab();
+async function captureActiveTab(tabId) {
+  const tab = await requireReadableTab(tabId);
+  if (tabId !== undefined && tabId !== null && tab.active !== true) throw new Error('SELECTED_TAB_NOT_ACTIVE');
   const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
   const match = /^data:(image\/png);base64,(.+)$/.exec(dataUrl || '');
   if (!match) throw new Error('SCREENSHOT_CAPTURE_FAILED');
@@ -974,9 +1030,9 @@ async function captureActiveTab() {
   };
 }
 
-async function startActiveTabNetworkCapture(options = {}) {
-  const tab = await requireReadableActiveTab();
-  return startNetworkCapture(tab, options);
+async function startActiveTabNetworkCapture(options = {}, tabId, ownerClientId = LOCAL_CAPTURE_OWNER) {
+  const tab = await requireReadableTab(tabId);
+  return startNetworkCapture(tab, { ...options, ownerClientId });
 }
 
 function sendBridge(payload) {
@@ -1137,12 +1193,14 @@ async function ensureBridgeConnection() {
     lastBridgeError = null;
     await updateActionBadge(enabled).catch(() => {});
     log('bridge socket open; authenticating');
+    const browser = await getBrowserIdentity();
     sendOnSocket(socket, {
       type: 'AUTH',
       token: pairingToken,
       extensionId: chrome.runtime.id,
       version: chrome.runtime.getManifest().version,
-      protocolVersion: BRIDGE_PROTOCOL_VERSION
+      protocolVersion: BRIDGE_PROTOCOL_VERSION,
+      browser
     });
     authTimer = setTimeout(() => {
       if (socket === bridgeSocket && !bridgeAuthenticated) {
@@ -1186,10 +1244,12 @@ async function ensureBridgeConnection() {
           role: 'extension',
           version: chrome.runtime.getManifest().version,
           protocolVersion: BRIDGE_PROTOCOL_VERSION,
+          browser: await getBrowserIdentity(),
           capabilities: [
             'accessibility-outline-v2',
             'tab-snapshots-v1',
             'tab-list-v1',
+            'multi-browser-routing-v1',
             'shadow-dom',
             'safe-urls',
             'image-inventory-v1',
@@ -1229,24 +1289,25 @@ async function ensureBridgeConnection() {
 
         try {
           let payload;
-          if (message.type === 'GET_ACTIVE_TAB_TEXT') payload = await extractActiveTabText();
+          if (message.type === 'GET_ACTIVE_TAB_TEXT') payload = await extractActiveTabText(message.tabId === undefined ? undefined : Number(message.tabId), message.clientId || LOCAL_CAPTURE_OWNER);
           if (message.type === 'GET_TABS') payload = await listReadableTabs();
           if (message.type === 'GET_TAB_TEXT') {
             payload = await readTabText({
               tabId: message.tabId === undefined ? undefined : Number(message.tabId),
               snapshotId: message.snapshotId,
               offset: Number(message.offset),
-              maxChars: Number(message.maxChars)
+              maxChars: Number(message.maxChars),
+              clientId: message.clientId || LOCAL_CAPTURE_OWNER
             });
           }
-          if (message.type === 'GET_ACTIVE_TAB_IMAGES') payload = await extractActiveTabImages();
-          if (message.type === 'GET_ACTIVE_TAB_IMAGE') payload = await extractActiveTabImage(Number(message.frameId), Number(message.index));
-          if (message.type === 'CAPTURE_ACTIVE_TAB') payload = await captureActiveTab();
-          if (message.type === 'START_NETWORK_CAPTURE') payload = await startActiveTabNetworkCapture(message.options);
-          if (message.type === 'GET_NETWORK_CAPTURE_STATUS') payload = networkCaptureStatus();
-          if (message.type === 'GET_NETWORK_REQUESTS') payload = listNetworkRequests(message.options);
-          if (message.type === 'GET_NETWORK_EXCHANGE') payload = await getNetworkExchange(String(message.requestId || ''), message.options);
-          if (message.type === 'STOP_NETWORK_CAPTURE') payload = await stopNetworkCapture();
+          if (message.type === 'GET_ACTIVE_TAB_IMAGES') payload = await extractActiveTabImages(message.tabId === undefined ? undefined : Number(message.tabId));
+          if (message.type === 'GET_ACTIVE_TAB_IMAGE') payload = await extractActiveTabImage(Number(message.frameId), Number(message.index), message.tabId === undefined ? undefined : Number(message.tabId));
+          if (message.type === 'CAPTURE_ACTIVE_TAB') payload = await captureActiveTab(message.tabId === undefined ? undefined : Number(message.tabId));
+          if (message.type === 'START_NETWORK_CAPTURE') payload = await startActiveTabNetworkCapture(message.options, message.tabId === undefined ? undefined : Number(message.tabId), message.clientId);
+          if (message.type === 'GET_NETWORK_CAPTURE_STATUS') payload = networkCaptureStatus(message.clientId);
+          if (message.type === 'GET_NETWORK_REQUESTS') payload = listNetworkRequests(message.options, message.clientId);
+          if (message.type === 'GET_NETWORK_EXCHANGE') payload = await getNetworkExchange(String(message.requestId || ''), message.options, message.clientId);
+          if (message.type === 'STOP_NETWORK_CAPTURE') payload = await stopNetworkCapture('manual', message.clientId);
           sendOnSocket(socket, { type: 'RESPONSE', id, ok: true, ...payload });
         } catch (error) {
           sendOnSocket(socket, { type: 'RESPONSE', id, ok: false, error: error?.message || String(error) });
@@ -1314,6 +1375,7 @@ async function scheduleReconnect() {
 }
 
 async function initializeDefaults() {
+  await getBrowserIdentity();
   const data = await chrome.storage.local.get(STORAGE_KEY);
   if (typeof data[STORAGE_KEY] !== 'boolean') {
     await chrome.storage.local.set({ [STORAGE_KEY]: DEFAULT_ENABLED });
@@ -1343,11 +1405,15 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area !== 'local' || (!changes[STORAGE_KEY] && !changes[PAIRING_TOKEN_KEY])) return;
+  if (area !== 'local' || (!changes[STORAGE_KEY] && !changes[PAIRING_TOKEN_KEY] && !changes[BROWSER_LABEL_KEY])) return;
 
   if (changes[PAIRING_TOKEN_KEY]) {
     log('storage change', PAIRING_TOKEN_KEY, { paired: typeof changes[PAIRING_TOKEN_KEY].newValue === 'string' });
     closeBridgeSocket('pairing_changed');
+  }
+  if (changes[BROWSER_LABEL_KEY]) {
+    log('storage change', BROWSER_LABEL_KEY);
+    closeBridgeSocket('browser_label_changed');
   }
   if (changes[STORAGE_KEY]) {
     log('storage change', STORAGE_KEY, changes[STORAGE_KEY]);
@@ -1391,6 +1457,14 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         sendResponse({ ok: true, paired: !!(await getPairingToken()) });
         return;
       }
+      case 'GET_BROWSER_IDENTITY': {
+        sendResponse({ ok: true, ...(await getBrowserIdentity()) });
+        return;
+      }
+      case 'SET_BROWSER_LABEL': {
+        sendResponse({ ok: true, ...(await setBrowserLabel(message.label)) });
+        return;
+      }
       case 'SET_PAIRING_TOKEN': {
         const paired = await setPairingToken(message.token);
         sendResponse({ ok: true, paired });
@@ -1412,7 +1486,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             tabId: message.tabId === undefined ? undefined : Number(message.tabId),
             snapshotId: message.snapshotId,
             offset: Number(message.offset),
-            maxChars: Number(message.maxChars)
+            maxChars: Number(message.maxChars),
+            clientId: LOCAL_CAPTURE_OWNER
           }))
         });
         return;
@@ -1430,23 +1505,23 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         return;
       }
       case 'START_NETWORK_CAPTURE': {
-        sendResponse({ ok: true, ...(await startActiveTabNetworkCapture(message.options)) });
+        sendResponse({ ok: true, ...(await startActiveTabNetworkCapture(message.options, undefined, LOCAL_CAPTURE_OWNER)) });
         return;
       }
       case 'GET_NETWORK_CAPTURE_STATUS': {
-        sendResponse({ ok: true, ...networkCaptureStatus() });
+        sendResponse({ ok: true, ...networkCaptureStatus(LOCAL_CAPTURE_OWNER) });
         return;
       }
       case 'GET_NETWORK_REQUESTS': {
-        sendResponse({ ok: true, ...listNetworkRequests(message.options) });
+        sendResponse({ ok: true, ...listNetworkRequests(message.options, LOCAL_CAPTURE_OWNER) });
         return;
       }
       case 'GET_NETWORK_EXCHANGE': {
-        sendResponse({ ok: true, ...(await getNetworkExchange(String(message.requestId || ''), message.options)) });
+        sendResponse({ ok: true, ...(await getNetworkExchange(String(message.requestId || ''), message.options, LOCAL_CAPTURE_OWNER)) });
         return;
       }
       case 'STOP_NETWORK_CAPTURE': {
-        sendResponse({ ok: true, ...(await stopNetworkCapture()) });
+        sendResponse({ ok: true, ...(await stopNetworkCapture('manual', LOCAL_CAPTURE_OWNER)) });
         return;
       }
       case 'TEST_ACTIVE_TAB': {
