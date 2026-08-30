@@ -7,20 +7,29 @@ import {
 } from './network-capture.js';
 
 const STORAGE_KEY = 'agentTextAccessEnabled';
+const PAIRING_TOKEN_KEY = 'agentBridgePairingToken';
 const DEFAULT_ENABLED = false;
 
 const BRIDGE_WS_URL = 'ws://127.0.0.1:17373/extension';
 const BRIDGE_HTTP_STATUS_URL = 'http://127.0.0.1:17374/status';
 const RECONNECT_BASE_MS = 1000;
-const RECONNECT_MAX_MS = 30000;
+const RECONNECT_MAX_MS = 5000;
 const RECONNECT_ALARM = 'agentBridgeReconnect';
+const BRIDGE_AUTH_TIMEOUT_MS = 5000;
+const BRIDGE_PROTOCOL_VERSION = 3;
 
 let bridgeSocket = null;
+let bridgeAuthenticated = false;
 let bridgeConnectionState = 'disconnected';
 let lastBridgeError = null;
 let reconnectDelayMs = RECONNECT_BASE_MS;
 let reconnectTimer = null;
-let extractionPromise = null;
+const extractionPromises = new Map();
+const textSnapshots = new Map();
+
+const TEXT_SNAPSHOT_TTL_MS = 2 * 60 * 1000;
+const MAX_TEXT_SNAPSHOTS = 4;
+const MAX_SNAPSHOT_CHARS = 500000;
 
 function ts() {
   return new Date().toISOString();
@@ -50,6 +59,21 @@ async function setEnabled(enabled) {
   await chrome.storage.local.set({ [STORAGE_KEY]: normalized });
   log('SET_ENABLED', normalized);
   return normalized;
+}
+
+async function getPairingToken() {
+  const data = await chrome.storage.local.get(PAIRING_TOKEN_KEY);
+  const token = typeof data[PAIRING_TOKEN_KEY] === 'string' ? data[PAIRING_TOKEN_KEY].trim() : '';
+  return token.length >= 32 && token.length <= 512 ? token : '';
+}
+
+async function setPairingToken(value) {
+  const token = String(value || '').trim();
+  if (token && (token.length < 32 || token.length > 512)) throw new Error('INVALID_PAIRING_TOKEN');
+  if (token) await chrome.storage.local.set({ [PAIRING_TOKEN_KEY]: token });
+  else await chrome.storage.local.remove(PAIRING_TOKEN_KEY);
+  log('pairing token updated', { paired: !!token });
+  return !!token;
 }
 
 function isUnsupportedUrl(url) {
@@ -114,9 +138,47 @@ async function getActiveTabInfo() {
   const tab = tabs[0];
   return {
     id: tab?.id,
+    windowId: tab?.windowId,
     title: tab?.title || '',
     url: sanitizeUrl(tab?.url || ''),
     supported: !!tab?.id && !isUnsupportedUrl(tab.url) && !isNoisyAwsConsoleUrl(tab.url)
+  };
+}
+
+async function getReadableTab(tabId) {
+  if (tabId === undefined || tabId === null) return getActiveTab();
+  if (!Number.isInteger(tabId) || tabId < 0) throw new Error('INVALID_TAB_ID');
+
+  let tab;
+  try {
+    tab = await chrome.tabs.get(tabId);
+  } catch {
+    throw new Error('TAB_NOT_FOUND');
+  }
+  if (!tab?.id) throw new Error('TAB_NOT_FOUND');
+  if (isUnsupportedUrl(tab.url) || isNoisyAwsConsoleUrl(tab.url)) throw new Error('UNSUPPORTED_PAGE');
+  return tab;
+}
+
+async function listReadableTabs() {
+  if (!(await getEnabled())) throw new Error('ACCESS_DISABLED');
+  const tabs = await chrome.tabs.query({});
+  return {
+    tabs: tabs
+      .filter((tab) => tab?.id && !isUnsupportedUrl(tab.url) && !isNoisyAwsConsoleUrl(tab.url))
+      .sort((a, b) => Number(b.active) - Number(a.active) || Number(b.lastAccessed || 0) - Number(a.lastAccessed || 0))
+      .slice(0, 200)
+      .map((tab) => ({
+        tabId: tab.id,
+        windowId: tab.windowId,
+        active: tab.active === true,
+        pinned: tab.pinned === true,
+        audible: tab.audible === true,
+        discarded: tab.discarded === true,
+        title: tab.title || '',
+        url: sanitizeUrl(tab.url || ''),
+        lastAccessed: Number(tab.lastAccessed || 0)
+      }))
   };
 }
 
@@ -215,14 +277,14 @@ function summarizeStats(frames) {
   );
 }
 
-async function extractActiveTabTextOnce() {
+async function extractActiveTabTextOnce(tabId) {
   const enabled = await getEnabled();
   if (!enabled) {
     warn('extractActiveTabText blocked: ACCESS_DISABLED');
     throw new Error('ACCESS_DISABLED');
   }
 
-  const tab = await getActiveTab();
+  const tab = await getReadableTab(tabId);
   if (!tab?.id) {
     warn('extractActiveTabText blocked: NO_ACTIVE_TAB');
     throw new Error('NO_ACTIVE_TAB');
@@ -418,11 +480,13 @@ async function extractActiveTabTextOnce() {
         const invalidSuffix = invalid && invalid !== 'false' ? ` invalid=${invalid}` : '';
         const idHint = elementIdHint(el);
 
-        if (/^h[1-6]$/.test(tag)) {
+        if (/^h[1-6]$/.test(tag) || role === 'heading') {
           const label = labelOf(el);
+          const rawLevel = /^h[1-6]$/.test(tag) ? Number(tag[1]) : Number(safeAttr(el, 'aria-level'));
+          const level = Number.isInteger(rawLevel) && rawLevel >= 1 && rawLevel <= 6 ? rawLevel : 2;
           if (label) {
             stats.headings += 1;
-            add(`${'#'.repeat(Number(tag[1]))} ${label}`);
+            add(`${'#'.repeat(level)} ${label}`);
           }
           return true;
         }
@@ -490,9 +554,25 @@ async function extractActiveTabTextOnce() {
         if (tag === 'table' || role === 'table' || role === 'grid') {
           stats.tables += 1;
           const caption = el.querySelector('caption')?.innerText || safeAttr(el, 'aria-label') || safeAttr(el, 'data-testid');
-          const headers = Array.from(el.querySelectorAll('th')).map((th) => oneLine(th.innerText, 80)).filter(Boolean).slice(0, 8);
+          const headers = Array.from(el.querySelectorAll('th, [role="columnheader"]'))
+            .map((th) => oneLine(th.innerText || th.textContent, 100))
+            .filter(Boolean)
+            .slice(0, 16);
           add(`[table] ${caption || '(table)'}${headers.length ? ` | columns: ${headers.join(' | ')}` : ''}${idHint}`);
-          return false;
+
+          const tableSelector = 'table, [role="table"], [role="grid"]';
+          const rows = Array.from(el.querySelectorAll('tr, [role="row"]'))
+            .filter((row) => row.closest(tableSelector) === el);
+          for (const [rowIndex, row] of rows.slice(0, 100).entries()) {
+            const cells = Array.from(row.querySelectorAll(':scope > th, :scope > td, :scope > [role="cell"], :scope > [role="gridcell"], :scope > [role="rowheader"], :scope > [role="columnheader"]'))
+              .map((cell) => oneLine(cell.innerText || cell.textContent, 140))
+              .filter(Boolean)
+              .slice(0, 16);
+            if (cells.length) add(`[row ${rowIndex + 1}] ${cells.join(' | ')}`);
+            if (budgetExceeded()) break;
+          }
+          if (rows.length > 100) truncationReasons.add('table-row-limit');
+          return true;
         }
 
         if (tag === 'summary') {
@@ -614,8 +694,17 @@ async function extractActiveTabTextOnce() {
 
   const usefulFrames = frames.filter((frame) => frame.text && !isNoisyAwsConsoleFrame(frame));
   const truncationReasons = [...new Set(usefulFrames.flatMap((frame) => frame.truncationReasons))];
-  const text = joinFrameTexts(tab, frames);
+  const joinedText = joinFrameTexts(tab, frames);
+  const text = joinedText.slice(0, MAX_SNAPSHOT_CHARS);
+  if (joinedText.length > text.length) truncationReasons.push('snapshot-char-limit');
+  const capturedAt = new Date().toISOString();
+  const snapshotId = crypto.randomUUID();
   const payload = {
+    snapshotId,
+    tabId: tab.id,
+    windowId: tab.windowId,
+    capturedAt,
+    expiresAt: new Date(Date.now() + TEXT_SNAPSHOT_TTL_MS).toISOString(),
     url: sanitizeUrl(tab.url),
     title: tab.title || frames.find((frame) => frame.isTop)?.title || '',
     text,
@@ -623,7 +712,7 @@ async function extractActiveTabTextOnce() {
     frameCount: frames.length,
     usefulFrameCount: usefulFrames.length,
     skippedNoisyFrameCount: frames.filter(isNoisyAwsConsoleFrame).length,
-    truncated: usefulFrames.some((frame) => frame.truncated),
+    truncated: usefulFrames.some((frame) => frame.truncated) || joinedText.length > text.length,
     truncationReasons,
     extraction: {
       visitedNodes: usefulFrames.reduce((sum, frame) => sum + frame.visitedNodes, 0),
@@ -631,6 +720,8 @@ async function extractActiveTabTextOnce() {
     },
     stats: summarizeStats(usefulFrames)
   };
+
+  cacheTextSnapshot(payload);
 
   log(
     'extractActiveTabText done',
@@ -643,18 +734,72 @@ async function extractActiveTabTextOnce() {
   return payload;
 }
 
-async function extractActiveTabText() {
-  if (extractionPromise) {
-    log('joining extraction already in progress');
-    return extractionPromise;
+function cleanupTextSnapshots() {
+  const now = Date.now();
+  for (const [snapshotId, snapshot] of textSnapshots.entries()) {
+    if (snapshot.expiresAtMs <= now) textSnapshots.delete(snapshotId);
+  }
+  while (textSnapshots.size > MAX_TEXT_SNAPSHOTS) {
+    textSnapshots.delete(textSnapshots.keys().next().value);
+  }
+}
+
+function cacheTextSnapshot(payload) {
+  cleanupTextSnapshots();
+  textSnapshots.set(payload.snapshotId, {
+    ...payload,
+    expiresAtMs: Date.now() + TEXT_SNAPSHOT_TTL_MS
+  });
+  cleanupTextSnapshots();
+}
+
+async function extractActiveTabText(tabId) {
+  const key = tabId === undefined || tabId === null ? 'active' : `tab:${tabId}`;
+  const existing = extractionPromises.get(key);
+  if (existing) {
+    log('joining extraction already in progress', key);
+    return existing;
   }
 
-  extractionPromise = extractActiveTabTextOnce();
+  const promise = extractActiveTabTextOnce(tabId);
+  extractionPromises.set(key, promise);
   try {
-    return await extractionPromise;
+    return await promise;
   } finally {
-    extractionPromise = null;
+    extractionPromises.delete(key);
   }
+}
+
+async function readTabText(options = {}) {
+  if (!(await getEnabled())) throw new Error('ACCESS_DISABLED');
+  cleanupTextSnapshots();
+
+  const requestedSnapshotId = typeof options.snapshotId === 'string' ? options.snapshotId.trim() : '';
+  let snapshot;
+  if (requestedSnapshotId) {
+    snapshot = textSnapshots.get(requestedSnapshotId);
+    if (!snapshot) throw new Error('SNAPSHOT_EXPIRED');
+    if (options.tabId !== undefined && Number(options.tabId) !== snapshot.tabId) {
+      throw new Error('SNAPSHOT_TAB_MISMATCH');
+    }
+  } else {
+    snapshot = await extractActiveTabText(options.tabId);
+  }
+
+  const offset = Math.min(Math.max(Number.isInteger(options.offset) ? options.offset : 0, 0), snapshot.text.length);
+  const maxChars = Math.min(Math.max(Number.isInteger(options.maxChars) ? options.maxChars : 40000, 1000), 100000);
+  const text = snapshot.text.slice(offset, offset + maxChars);
+  const nextOffset = offset + text.length < snapshot.text.length ? offset + text.length : undefined;
+  const { expiresAtMs: _expiresAtMs, ...metadata } = snapshot;
+
+  return {
+    ...metadata,
+    text,
+    sourceTextLength: snapshot.text.length,
+    offset,
+    returnedCharacters: text.length,
+    nextOffset
+  };
 }
 
 async function requireReadableActiveTab() {
@@ -835,7 +980,7 @@ async function startActiveTabNetworkCapture(options = {}) {
 }
 
 function sendBridge(payload) {
-  if (bridgeSocket && bridgeSocket.readyState === WebSocket.OPEN) {
+  if (bridgeAuthenticated && bridgeSocket && bridgeSocket.readyState === WebSocket.OPEN) {
     bridgeSocket.send(JSON.stringify(payload));
     return true;
   }
@@ -849,6 +994,8 @@ async function bridgeStatusPayload() {
     type: 'STATE',
     enabled: await getEnabled(),
     connectionState: bridgeConnectionState,
+    authenticated: bridgeAuthenticated,
+    paired: !!(await getPairingToken()),
     lastError: lastBridgeError
   };
 }
@@ -882,17 +1029,23 @@ function sendOnSocket(socket, payload) {
   return true;
 }
 
-async function probeBridge() {
+async function probeBridge(token) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 1500);
   try {
     const response = await fetch(BRIDGE_HTTP_STATUS_URL, {
       method: 'GET',
+      headers: { authorization: `Bearer ${token}` },
       cache: 'no-store',
       signal: controller.signal
     });
-    return response.ok;
-  } catch {
+    if (response.status === 401) throw new Error('PAIRING_TOKEN_REJECTED');
+    if (!response.ok) return false;
+    const status = await response.json().catch(() => null);
+    if (status?.bridgeProtocolVersion !== BRIDGE_PROTOCOL_VERSION) throw new Error('BRIDGE_UPDATE_REQUIRED');
+    return true;
+  } catch (error) {
+    if (error?.message === 'PAIRING_TOKEN_REJECTED' || error?.message === 'BRIDGE_UPDATE_REQUIRED') throw error;
     return false;
   } finally {
     clearTimeout(timeout);
@@ -905,7 +1058,8 @@ function closeBridgeSocket(reason = 'manual_close') {
 
   const socket = bridgeSocket;
   bridgeSocket = null;
-  bridgeConnectionState = reason === 'disabled' ? 'disabled' : 'disconnected';
+  bridgeAuthenticated = false;
+  bridgeConnectionState = reason === 'disabled' ? 'disabled' : reason === 'unpaired' ? 'unpaired' : 'disconnected';
   if (socket) {
     try {
       socket.close();
@@ -929,6 +1083,13 @@ async function ensureBridgeConnection() {
     return;
   }
 
+  const pairingToken = await getPairingToken();
+  if (!pairingToken) {
+    closeBridgeSocket('unpaired');
+    lastBridgeError = 'Pairing token is required';
+    return;
+  }
+
   if (bridgeSocket && (bridgeSocket.readyState === WebSocket.OPEN || bridgeSocket.readyState === WebSocket.CONNECTING)) {
     return;
   }
@@ -937,11 +1098,18 @@ async function ensureBridgeConnection() {
   clearReconnectTimer();
   bridgeConnectionState = 'probing';
   await updateActionBadge(enabled).catch(() => {});
-  if (!(await probeBridge())) {
-    bridgeConnectionState = 'disconnected';
-    lastBridgeError = 'Local bridge is not running';
+  try {
+    if (!(await probeBridge(pairingToken))) {
+      bridgeConnectionState = 'disconnected';
+      lastBridgeError = 'Local bridge is not running';
+      await updateActionBadge(enabled).catch(() => {});
+      await scheduleReconnect();
+      return;
+    }
+  } catch (error) {
+    bridgeConnectionState = error?.message === 'PAIRING_TOKEN_REJECTED' ? 'auth-failed' : 'update-required';
+    lastBridgeError = error?.message || String(error);
     await updateActionBadge(enabled).catch(() => {});
-    await scheduleReconnect();
     return;
   }
 
@@ -961,30 +1129,27 @@ async function ensureBridgeConnection() {
     return;
   }
 
+  let authTimer = null;
   socket.addEventListener('open', async () => {
     if (socket !== bridgeSocket) return;
-    reconnectDelayMs = RECONNECT_BASE_MS;
-    bridgeConnectionState = 'connected';
+    bridgeAuthenticated = false;
+    bridgeConnectionState = 'authenticating';
     lastBridgeError = null;
-    await chrome.alarms.clear(RECONNECT_ALARM).catch(() => {});
     await updateActionBadge(enabled).catch(() => {});
-    log('bridge socket open');
+    log('bridge socket open; authenticating');
     sendOnSocket(socket, {
-      type: 'HELLO',
-      role: 'extension',
+      type: 'AUTH',
+      token: pairingToken,
+      extensionId: chrome.runtime.id,
       version: chrome.runtime.getManifest().version,
-      protocolVersion: 2,
-      capabilities: [
-        'accessibility-outline-v2',
-        'shadow-dom',
-        'safe-urls',
-        'image-inventory-v1',
-        'image-fetch-v1',
-        'visible-tab-screenshot-v1',
-        'active-tab-network-inspector-v1'
-      ]
+      protocolVersion: BRIDGE_PROTOCOL_VERSION
     });
-    sendOnSocket(socket, await bridgeStatusPayload());
+    authTimer = setTimeout(() => {
+      if (socket === bridgeSocket && !bridgeAuthenticated) {
+        lastBridgeError = 'Bridge authentication timed out';
+        socket.close(4003, 'AUTH_TIMEOUT');
+      }
+    }, BRIDGE_AUTH_TIMEOUT_MS);
   });
 
   socket.addEventListener('message', async (event) => {
@@ -998,9 +1163,57 @@ async function ensureBridgeConnection() {
         throw new Error('INVALID_MESSAGE');
       }
 
+      if (message.type === 'AUTH_OK') {
+        if (message.protocolVersion !== BRIDGE_PROTOCOL_VERSION) {
+          bridgeConnectionState = 'update-required';
+          lastBridgeError = 'BRIDGE_UPDATE_REQUIRED';
+          socket.close(4004, 'BRIDGE_UPDATE_REQUIRED');
+          return;
+        }
+        if (authTimer) {
+          clearTimeout(authTimer);
+          authTimer = null;
+        }
+        bridgeAuthenticated = true;
+        reconnectDelayMs = RECONNECT_BASE_MS;
+        bridgeConnectionState = 'connected';
+        lastBridgeError = null;
+        await chrome.alarms.clear(RECONNECT_ALARM).catch(() => {});
+        await updateActionBadge(enabled).catch(() => {});
+        log('bridge authenticated');
+        sendOnSocket(socket, {
+          type: 'HELLO',
+          role: 'extension',
+          version: chrome.runtime.getManifest().version,
+          protocolVersion: BRIDGE_PROTOCOL_VERSION,
+          capabilities: [
+            'accessibility-outline-v2',
+            'tab-snapshots-v1',
+            'tab-list-v1',
+            'shadow-dom',
+            'safe-urls',
+            'image-inventory-v1',
+            'image-fetch-v1',
+            'visible-tab-screenshot-v1',
+            'active-tab-network-inspector-v1'
+          ]
+        });
+        sendOnSocket(socket, await bridgeStatusPayload());
+        return;
+      }
+      if (message.type === 'AUTH_ERROR') {
+        bridgeConnectionState = 'auth-failed';
+        lastBridgeError = message.error || 'AUTH_FAILED';
+        socket.close(4003, 'AUTH_FAILED');
+        return;
+      }
+      if (!bridgeAuthenticated) throw new Error('MESSAGE_BEFORE_AUTH');
+
       if (
         [
           'GET_ACTIVE_TAB_TEXT',
+          'GET_TABS',
+          'GET_TAB_TEXT',
           'GET_ACTIVE_TAB_IMAGES',
           'GET_ACTIVE_TAB_IMAGE',
           'CAPTURE_ACTIVE_TAB',
@@ -1017,13 +1230,22 @@ async function ensureBridgeConnection() {
         try {
           let payload;
           if (message.type === 'GET_ACTIVE_TAB_TEXT') payload = await extractActiveTabText();
+          if (message.type === 'GET_TABS') payload = await listReadableTabs();
+          if (message.type === 'GET_TAB_TEXT') {
+            payload = await readTabText({
+              tabId: message.tabId === undefined ? undefined : Number(message.tabId),
+              snapshotId: message.snapshotId,
+              offset: Number(message.offset),
+              maxChars: Number(message.maxChars)
+            });
+          }
           if (message.type === 'GET_ACTIVE_TAB_IMAGES') payload = await extractActiveTabImages();
           if (message.type === 'GET_ACTIVE_TAB_IMAGE') payload = await extractActiveTabImage(Number(message.frameId), Number(message.index));
           if (message.type === 'CAPTURE_ACTIVE_TAB') payload = await captureActiveTab();
           if (message.type === 'START_NETWORK_CAPTURE') payload = await startActiveTabNetworkCapture(message.options);
           if (message.type === 'GET_NETWORK_CAPTURE_STATUS') payload = networkCaptureStatus();
           if (message.type === 'GET_NETWORK_REQUESTS') payload = listNetworkRequests(message.options);
-          if (message.type === 'GET_NETWORK_EXCHANGE') payload = getNetworkExchange(String(message.requestId || ''), message.options);
+          if (message.type === 'GET_NETWORK_EXCHANGE') payload = await getNetworkExchange(String(message.requestId || ''), message.options);
           if (message.type === 'STOP_NETWORK_CAPTURE') payload = await stopNetworkCapture();
           sendOnSocket(socket, { type: 'RESPONSE', id, ok: true, ...payload });
         } catch (error) {
@@ -1041,6 +1263,7 @@ async function ensureBridgeConnection() {
 
   socket.addEventListener('error', () => {
     if (socket !== bridgeSocket) return;
+    bridgeAuthenticated = false;
     lastBridgeError = 'WebSocket connection error';
     bridgeConnectionState = 'disconnected';
     updateActionBadge(enabled).catch(() => {});
@@ -1052,9 +1275,14 @@ async function ensureBridgeConnection() {
   });
 
   socket.addEventListener('close', async (event) => {
+    if (authTimer) {
+      clearTimeout(authTimer);
+      authTimer = null;
+    }
     if (socket !== bridgeSocket) return;
     bridgeSocket = null;
-    bridgeConnectionState = 'disconnected';
+    bridgeAuthenticated = false;
+    if (!['auth-failed', 'update-required'].includes(bridgeConnectionState)) bridgeConnectionState = 'disconnected';
     lastBridgeError = event.reason || lastBridgeError || `WebSocket closed (${event.code})`;
     await updateActionBadge(enabled).catch(() => {});
     warn('bridge disconnected', lastBridgeError);
@@ -1115,21 +1343,24 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area !== 'local' || !changes[STORAGE_KEY]) {
-    return;
-  }
+  if (area !== 'local' || (!changes[STORAGE_KEY] && !changes[PAIRING_TOKEN_KEY])) return;
 
-  log('storage change', STORAGE_KEY, changes[STORAGE_KEY]);
+  if (changes[PAIRING_TOKEN_KEY]) {
+    log('storage change', PAIRING_TOKEN_KEY, { paired: typeof changes[PAIRING_TOKEN_KEY].newValue === 'string' });
+    closeBridgeSocket('pairing_changed');
+  }
+  if (changes[STORAGE_KEY]) {
+    log('storage change', STORAGE_KEY, changes[STORAGE_KEY]);
+    if (changes[STORAGE_KEY].newValue !== true) {
+      stopNetworkCapture().catch((error) => {
+        err('stopNetworkCapture on access disable failed', error?.message || String(error));
+      });
+    }
+  }
 
   ensureBridgeConnection().catch((error) => {
     err('ensureBridgeConnection on storage change failed', error?.message || String(error));
   });
-
-  if (changes[STORAGE_KEY].newValue !== true) {
-    stopNetworkCapture().catch((error) => {
-      err('stopNetworkCapture on access disable failed', error?.message || String(error));
-    });
-  }
 
   bridgeStatusPayload().then(sendBridge).catch((error) => {
     err('bridgeStatusPayload send failed', error?.message || String(error));
@@ -1156,9 +1387,34 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         sendResponse({ ok: true, enabled });
         return;
       }
+      case 'GET_PAIRING_STATUS': {
+        sendResponse({ ok: true, paired: !!(await getPairingToken()) });
+        return;
+      }
+      case 'SET_PAIRING_TOKEN': {
+        const paired = await setPairingToken(message.token);
+        sendResponse({ ok: true, paired });
+        return;
+      }
       case 'GET_ACTIVE_TAB_TEXT': {
         const payload = await extractActiveTabText();
         sendResponse({ ok: true, ...payload });
+        return;
+      }
+      case 'GET_TABS': {
+        sendResponse({ ok: true, ...(await listReadableTabs()) });
+        return;
+      }
+      case 'GET_TAB_TEXT': {
+        sendResponse({
+          ok: true,
+          ...(await readTabText({
+            tabId: message.tabId === undefined ? undefined : Number(message.tabId),
+            snapshotId: message.snapshotId,
+            offset: Number(message.offset),
+            maxChars: Number(message.maxChars)
+          }))
+        });
         return;
       }
       case 'GET_ACTIVE_TAB_IMAGES': {
@@ -1186,7 +1442,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         return;
       }
       case 'GET_NETWORK_EXCHANGE': {
-        sendResponse({ ok: true, ...getNetworkExchange(String(message.requestId || ''), message.options) });
+        sendResponse({ ok: true, ...(await getNetworkExchange(String(message.requestId || ''), message.options)) });
         return;
       }
       case 'STOP_NETWORK_CAPTURE': {
@@ -1200,9 +1456,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         return;
       }
       case 'GET_BRIDGE_STATUS': {
+        await ensureBridgeConnection();
         sendResponse({
           ok: true,
-          connected: !!bridgeSocket && bridgeSocket.readyState === WebSocket.OPEN,
+          connected: bridgeAuthenticated && !!bridgeSocket && bridgeSocket.readyState === WebSocket.OPEN,
+          authenticated: bridgeAuthenticated,
+          paired: !!(await getPairingToken()),
           connectionState: bridgeConnectionState,
           lastError: lastBridgeError
         });

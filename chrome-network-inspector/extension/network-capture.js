@@ -5,15 +5,29 @@ const DEFAULT_MAX_BODY_BYTES = 512 * 1024;
 const MAX_BODY_BYTES_LIMIT = 2 * 1024 * 1024;
 const MAX_STREAM_ITEMS = 300;
 const MAX_STREAM_BYTES = 512 * 1024;
+const DEFAULT_CAPTURE_TTL_MS = 10 * 60 * 1000;
+const MIN_CAPTURE_TTL_MS = 60 * 1000;
+const MAX_CAPTURE_TTL_MS = 60 * 60 * 1000;
+const CAPTURE_EXPIRY_ALARM = 'agentNetworkCaptureExpiry';
+const ACCESS_STORAGE_KEY = 'agentTextAccessEnabled';
 
 const SENSITIVE_NAME_RE = /(^|[-_])(authorization|proxy-authorization|cookie|set-cookie|api[-_]?key|token|secret|credential|password|passwd|session|jwt|csrf|xsrf|signature)([-_]|$)/i;
 const SENSITIVE_QUERY_RE = /token|secret|credential|authorization|api[-_]?key|access[-_]?key|signature|session|jwt|auth|code|password/i;
 
 let capture = null;
+let captureStartPromise = null;
 let sequence = 0;
 
 function nowIso() {
   return new Date().toISOString();
+}
+
+function originOf(value) {
+  try {
+    return new URL(String(value || '')).origin;
+  } catch {
+    return '';
+  }
 }
 
 function clampInteger(value, fallback, minimum, maximum) {
@@ -54,11 +68,31 @@ function normalizeHeaders(headers) {
   );
 }
 
-function sanitizeHeaders(headers, includeSensitive) {
+function sanitizeUrlHeader(value) {
+  const original = String(value || '');
+  try {
+    const absolute = /^[a-z][a-z\d+.-]*:/i.test(original);
+    const url = new URL(original, 'https://redaction.invalid');
+    url.hash = '';
+    for (const key of [...url.searchParams.keys()]) {
+      if (SENSITIVE_QUERY_RE.test(key)) url.searchParams.set(key, '[redacted]');
+    }
+    return absolute ? url.toString() : `${url.pathname}${url.search}`;
+  } catch {
+    return '[redacted-url]';
+  }
+}
+
+export function sanitizeHeaders(headers, includeSensitive) {
   const normalized = normalizeHeaders(headers);
   if (includeSensitive) return normalized;
+  const urlHeaders = new Set(['referer', 'referrer', 'location', 'content-location']);
   return Object.fromEntries(
-    Object.entries(normalized).map(([name, value]) => [name, SENSITIVE_NAME_RE.test(name) ? '[redacted]' : value])
+    Object.entries(normalized).map(([name, value]) => {
+      if (SENSITIVE_NAME_RE.test(name)) return [name, '[redacted]'];
+      if (urlHeaders.has(name.toLowerCase())) return [name, sanitizeUrlHeader(value)];
+      return [name, value];
+    })
   );
 }
 
@@ -95,15 +129,15 @@ function sanitizeStructuredValue(value, depth = 0) {
   return result;
 }
 
-function sanitizeBody(body, contentType, includeSensitive) {
+export function sanitizeBodyView(body, contentType, includeSensitive) {
   const text = typeof body === 'string' ? body : '';
-  if (!text || includeSensitive) return text;
+  if (!text || includeSensitive) return { text };
   const format = inferFormat(contentType, text);
   if (format === 'json' || format === 'graphql') {
     try {
-      return JSON.stringify(sanitizeStructuredValue(JSON.parse(text)), null, 2);
+      return { text: JSON.stringify(sanitizeStructuredValue(JSON.parse(text)), null, 2) };
     } catch {
-      return text;
+      return { text: '', omittedReason: 'unparseable-structured-body' };
     }
   }
   if (format === 'form-urlencoded') {
@@ -112,12 +146,12 @@ function sanitizeBody(body, contentType, includeSensitive) {
       for (const key of [...params.keys()]) {
         if (SENSITIVE_QUERY_RE.test(key)) params.set(key, '[redacted]');
       }
-      return params.toString();
+      return { text: params.toString() };
     } catch {
-      return text;
+      return { text: '', omittedReason: 'unparseable-form-body' };
     }
   }
-  return text;
+  return { text: '', omittedReason: `unsupported-redaction-format:${format}` };
 }
 
 function cookieView(item, includeSensitive) {
@@ -192,9 +226,13 @@ function createRecord(params, kind = 'http') {
       referrerPolicy: request.referrerPolicy
     },
     requestExtraInfos: [],
+    requestBodyState: typeof request.postData === 'string' ? 'ready' : request.hasPostData === true ? 'pending' : 'none',
+    requestBodyPromise: null,
     response: null,
     responseExtraInfos: [],
     responseBody: null,
+    responseBodyState: 'not-requested',
+    responseBodyPromise: null,
     streamItems: [],
     streamBytes: 0,
     streamTruncated: false,
@@ -207,9 +245,9 @@ function createRecord(params, kind = 'http') {
   return record;
 }
 
-function applyBodyLimit(target, property) {
-  if (!capture || typeof target?.[property] !== 'string') return;
-  const limited = truncateUtf8(target[property], capture.maxBodyBytes);
+function applyBodyLimit(target, property, maxBodyBytes = capture?.maxBodyBytes) {
+  if (!maxBodyBytes || typeof target?.[property] !== 'string') return;
+  const limited = truncateUtf8(target[property], maxBodyBytes);
   target[property] = limited.text;
   target[`${property}Bytes`] = limited.bytes;
   target[`${property}Truncated`] = limited.truncated;
@@ -257,17 +295,32 @@ function appendStreamItem(record, item) {
 }
 
 async function fetchRequestPostData(record) {
-  if (!capture?.active || !record?.request?.hasPostData || record.request.postData) return;
+  const owner = capture;
+  if (!record?.request?.hasPostData) {
+    if (record) record.requestBodyState = 'none';
+    return;
+  }
+  if (record.request.postData) {
+    record.requestBodyState = 'ready';
+    return;
+  }
+  if (!owner?.active) {
+    record.requestBodyState = 'unavailable';
+    return;
+  }
+  record.requestBodyState = 'pending';
   try {
-    const result = await chrome.debugger.sendCommand(capture.debuggee, 'Network.getRequestPostData', {
+    const result = await chrome.debugger.sendCommand(owner.debuggee, 'Network.getRequestPostData', {
       requestId: record.cdpRequestId
     });
     if (typeof result?.postData === 'string') {
       record.request.postData = result.postData;
-      applyBodyLimit(record.request, 'postData');
+      applyBodyLimit(record.request, 'postData', owner.maxBodyBytes);
     }
+    record.requestBodyState = 'ready';
   } catch (error) {
     record.request.postDataError = error?.message || String(error);
+    record.requestBodyState = 'failed';
   }
 }
 
@@ -283,22 +336,34 @@ function decodeBase64Utf8(value) {
 }
 
 async function fetchResponseBody(record) {
-  if (!capture?.active || !record || !isTextualResponse(record)) return;
+  const owner = capture;
+  if (!record) return;
+  if (!isTextualResponse(record)) {
+    record.responseBodyState = 'binary-omitted';
+    return;
+  }
+  if (!owner?.active) {
+    record.responseBodyState = 'unavailable';
+    return;
+  }
+  record.responseBodyState = 'pending';
   try {
-    const result = await chrome.debugger.sendCommand(capture.debuggee, 'Network.getResponseBody', {
+    const result = await chrome.debugger.sendCommand(owner.debuggee, 'Network.getResponseBody', {
       requestId: record.cdpRequestId
     });
     let body = typeof result?.body === 'string' ? result.body : '';
     if (result?.base64Encoded && body) body = decodeBase64Utf8(body);
-    const limited = truncateUtf8(body, capture.maxBodyBytes);
+    const limited = truncateUtf8(body, owner.maxBodyBytes);
     record.responseBody = {
       text: limited.text,
       bytes: limited.bytes,
       truncated: limited.truncated,
       base64EncodedByCdp: result?.base64Encoded === true
     };
+    record.responseBodyState = 'ready';
   } catch (error) {
     record.responseBody = { text: '', bytes: 0, truncated: false, error: error?.message || String(error) };
+    record.responseBodyState = 'failed';
   }
 }
 
@@ -311,14 +376,14 @@ function markRedirect(record, response) {
 }
 
 function handleDebuggerEvent(source, method, params) {
-  if (!capture || source.tabId !== capture.tabId) return;
+  if (!capture?.active || source.tabId !== capture.tabId) return;
 
   if (method === 'Network.requestWillBeSent') {
     const previous = currentRecord(params.requestId);
     if (params.redirectResponse && previous) markRedirect(previous, params.redirectResponse);
     const record = createRecord(params);
     addRecord(record);
-    fetchRequestPostData(record).catch(() => {});
+    record.requestBodyPromise = fetchRequestPostData(record);
     return;
   }
 
@@ -358,7 +423,7 @@ function handleDebuggerEvent(source, method, params) {
       record.state = 'finished';
       record.finishedAt = nowIso();
       record.encodedDataLength = Number(params.encodedDataLength || record.encodedDataLength || 0);
-      fetchResponseBody(record).catch(() => {});
+      record.responseBodyPromise = fetchResponseBody(record);
     }
     return;
   }
@@ -444,69 +509,159 @@ chrome.debugger.onEvent.addListener(handleDebuggerEvent);
 chrome.debugger.onDetach.addListener((source, reason) => {
   if (!capture || source.tabId !== capture.tabId) return;
   capture.active = false;
-  capture.stoppedAt = nowIso();
-  capture.detachReason = reason || 'detached';
+  capture.starting = false;
+  capture.attached = false;
+  capture.stoppedAt = capture.stoppedAt || nowIso();
+  capture.detachReason = capture.detachReason || reason || 'detached';
+  chrome.alarms.clear(CAPTURE_EXPIRY_ALARM).catch(() => {});
 });
 
-export async function startNetworkCapture(tab, options = {}) {
-  if (!tab?.id) throw new Error('NO_ACTIVE_TAB');
-  if (capture?.active) await stopNetworkCapture();
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name !== CAPTURE_EXPIRY_ALARM || !capture?.active) return;
+  stopNetworkCapture('ttl-expired').catch(() => {});
+});
 
-  const debuggee = { tabId: tab.id };
-  try {
-    await chrome.debugger.attach(debuggee, DEBUGGER_PROTOCOL_VERSION);
-  } catch (error) {
-    const message = error?.message || String(error);
-    if (/another debugger|already attached|cannot attach/i.test(message)) throw new Error(`DEBUGGER_ATTACH_FAILED:${message}`);
-    throw error;
+chrome.tabs.onRemoved.addListener((tabId) => {
+  if ((!capture?.active && !capture?.starting) || tabId !== capture?.tabId) return;
+  stopNetworkCapture('tab-closed').catch(() => {});
+});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if ((!capture?.active && !capture?.starting) || tabId !== capture?.tabId || typeof changeInfo.url !== 'string') return;
+  const nextOrigin = originOf(changeInfo.url);
+  if (nextOrigin && capture.origin && nextOrigin !== capture.origin) {
+    stopNetworkCapture('cross-origin-navigation').catch(() => {});
   }
+});
 
+async function assertCaptureCanStart(session) {
+  if (capture !== session || session.cancelled) throw new Error(session.detachReason || 'CAPTURE_START_CANCELLED');
+
+  const [currentTab, access] = await Promise.all([
+    chrome.tabs.get(session.tabId).catch(() => null),
+    chrome.storage.local.get(ACCESS_STORAGE_KEY).catch(() => ({}))
+  ]);
+  if (access[ACCESS_STORAGE_KEY] !== true) {
+    session.detachReason = 'access-disabled-during-start';
+    throw new Error('ACCESS_DISABLED');
+  }
+  if (!currentTab?.id) {
+    session.detachReason = 'tab-unavailable-during-start';
+    throw new Error('TAB_NOT_FOUND');
+  }
+  if (originOf(currentTab.url) !== session.origin) {
+    session.detachReason = 'cross-origin-navigation';
+    throw new Error('CAPTURE_TARGET_CHANGED');
+  }
+}
+
+async function startNetworkCaptureInternal(tab, options) {
+  const debuggee = { tabId: tab.id };
   sequence = 0;
-  capture = {
+  const session = {
     id: crypto.randomUUID(),
-    active: true,
+    active: false,
+    starting: true,
+    attached: false,
+    cancelled: false,
     tabId: tab.id,
     debuggee,
     tabTitle: tab.title || '',
     tabUrl: tab.url || '',
+    origin: originOf(tab.url),
     startedAt: nowIso(),
     stoppedAt: null,
     detachReason: null,
     maxRequests: clampInteger(options.maxRequests, DEFAULT_MAX_REQUESTS, 10, MAX_REQUESTS_LIMIT),
     maxBodyBytes: clampInteger(options.maxBodyBytes, DEFAULT_MAX_BODY_BYTES, 16 * 1024, MAX_BODY_BYTES_LIMIT),
+    ttlMs: clampInteger(options.captureTtlMs, DEFAULT_CAPTURE_TTL_MS, MIN_CAPTURE_TTL_MS, MAX_CAPTURE_TTL_MS),
     records: [],
     currentByCdpId: new Map(),
     pendingRequestExtras: new Map(),
     pendingResponseExtras: new Map(),
     droppedRequests: 0
   };
+  capture = session;
 
   try {
-    await chrome.debugger.sendCommand(debuggee, 'Network.enable', {
-      maxTotalBufferSize: 50 * 1024 * 1024,
-      maxResourceBufferSize: capture.maxBodyBytes * 2,
-      maxPostDataSize: capture.maxBodyBytes
-    });
-    await chrome.debugger.sendCommand(debuggee, 'Network.setCacheDisabled', { cacheDisabled: false });
+    await chrome.debugger.attach(debuggee, DEBUGGER_PROTOCOL_VERSION);
+    session.attached = true;
   } catch (error) {
-    await chrome.debugger.detach(debuggee).catch(() => {});
-    capture.active = false;
-    capture.detachReason = 'setup-failed';
-    throw new Error(`NETWORK_CAPTURE_SETUP_FAILED:${error?.message || String(error)}`);
+    session.starting = false;
+    session.stoppedAt = nowIso();
+    session.detachReason = 'attach-failed';
+    const message = error?.message || String(error);
+    if (/another debugger|already attached|cannot attach/i.test(message)) throw new Error(`DEBUGGER_ATTACH_FAILED:${message}`);
+    throw error;
   }
 
+  try {
+    await assertCaptureCanStart(session);
+    await chrome.debugger.sendCommand(debuggee, 'Network.enable', {
+      maxTotalBufferSize: 50 * 1024 * 1024,
+      maxResourceBufferSize: session.maxBodyBytes * 2,
+      maxPostDataSize: session.maxBodyBytes
+    });
+    await chrome.debugger.sendCommand(debuggee, 'Network.setCacheDisabled', { cacheDisabled: false });
+    await assertCaptureCanStart(session);
+  } catch (error) {
+    session.active = false;
+    session.starting = false;
+    session.stoppedAt = session.stoppedAt || nowIso();
+    session.detachReason = session.detachReason || 'setup-failed';
+    if (session.attached) await chrome.debugger.detach(debuggee).catch(() => {});
+    session.attached = false;
+    const message = error?.message || String(error);
+    if (session.cancelled) throw new Error(session.detachReason || 'CAPTURE_START_CANCELLED');
+    if (['ACCESS_DISABLED', 'TAB_NOT_FOUND', 'CAPTURE_TARGET_CHANGED', 'CAPTURE_START_CANCELLED', 'cross-origin-navigation', 'tab-closed'].includes(message)) {
+      throw new Error(message);
+    }
+    throw new Error(`NETWORK_CAPTURE_SETUP_FAILED:${message}`);
+  }
+
+  if (capture !== session || session.cancelled) throw new Error(session.detachReason || 'CAPTURE_START_CANCELLED');
+  session.active = true;
+  session.starting = false;
+  session.expiresAt = new Date(Date.now() + session.ttlMs).toISOString();
+  await chrome.alarms.create(CAPTURE_EXPIRY_ALARM, { when: Date.now() + session.ttlMs });
+  if (capture !== session || !session.active || session.cancelled) {
+    await chrome.alarms.clear(CAPTURE_EXPIRY_ALARM).catch(() => {});
+    throw new Error(session.detachReason || 'CAPTURE_START_CANCELLED');
+  }
   return networkCaptureStatus();
 }
 
-export async function stopNetworkCapture() {
+export async function startNetworkCapture(tab, options = {}) {
+  if (!tab?.id) throw new Error('NO_ACTIVE_TAB');
+  if (capture?.active || capture?.starting) await stopNetworkCapture('replaced');
+  if (captureStartPromise) await captureStartPromise.catch(() => {});
+
+  const promise = startNetworkCaptureInternal(tab, options);
+  captureStartPromise = promise;
+  try {
+    return await promise;
+  } finally {
+    if (captureStartPromise === promise) captureStartPromise = null;
+  }
+}
+
+export async function stopNetworkCapture(reason = 'manual') {
   if (!capture) return networkCaptureStatus();
-  if (capture.active) {
-    capture.active = false;
-    capture.stoppedAt = nowIso();
-    try {
-      await chrome.debugger.detach(capture.debuggee);
-    } catch (error) {
-      capture.detachReason = error?.message || String(error);
+  const session = capture;
+  if (session.active || session.starting || session.attached) {
+    session.cancelled = true;
+    session.active = false;
+    session.starting = false;
+    session.stoppedAt = session.stoppedAt || nowIso();
+    session.detachReason = reason;
+    await chrome.alarms.clear(CAPTURE_EXPIRY_ALARM).catch(() => {});
+    if (session.attached) {
+      try {
+        await chrome.debugger.detach(session.debuggee);
+      } catch (error) {
+        session.detachError = error?.message || String(error);
+      }
+      session.attached = false;
     }
   }
   return networkCaptureStatus();
@@ -519,12 +674,16 @@ export function networkCaptureStatus() {
   return {
     captureId: capture.id,
     active: capture.active,
+    starting: capture.starting === true,
     tabId: capture.tabId,
     title: capture.tabTitle,
     url: sanitizeUrl(capture.tabUrl),
     startedAt: capture.startedAt,
+    expiresAt: capture.expiresAt,
+    ttlMs: capture.ttlMs,
     stoppedAt: capture.stoppedAt,
     detachReason: capture.detachReason,
+    detachError: capture.detachError,
     requestCount: capture.records.length,
     droppedRequests: capture.droppedRequests,
     maxRequests: capture.maxRequests,
@@ -565,9 +724,11 @@ function recordSummary(record) {
     requestFormat: inferFormat(requestContentType, record.request.postData, record.request.url),
     hasRequestBody: record.request.hasPostData,
     capturedRequestBodyBytes: record.request.postDataBytes,
+    requestBodyState: record.requestBodyState,
     responseContentType,
     responseFormat: record.kind === 'websocket' ? 'websocket-frames' : inferFormat(responseContentType, record.responseBody?.text, record.request.url),
     capturedResponseBodyBytes: record.responseBody?.bytes || 0,
+    responseBodyState: record.responseBodyState,
     encodedDataLength: record.encodedDataLength || record.response?.encodedDataLength,
     durationMs: durationMs(record),
     requestCookieCount: requestCookieItems(record).length,
@@ -604,8 +765,16 @@ export function listNetworkRequests(options = {}) {
 
 function sanitizeStreamItem(item, includeSensitive) {
   const result = { ...item };
-  if (typeof result.data === 'string') result.data = sanitizeBody(result.data, '', includeSensitive);
-  if (typeof result.payloadData === 'string') result.payloadData = sanitizeBody(result.payloadData, '', includeSensitive);
+  if (typeof result.data === 'string') {
+    const view = sanitizeBodyView(result.data, '', includeSensitive);
+    result.data = view.text;
+    if (view.omittedReason) result.dataOmittedReason = view.omittedReason;
+  }
+  if (typeof result.payloadData === 'string') {
+    const view = sanitizeBodyView(result.payloadData, '', includeSensitive);
+    result.payloadData = view.text;
+    if (view.omittedReason) result.payloadDataOmittedReason = view.omittedReason;
+  }
   return result;
 }
 
@@ -629,10 +798,17 @@ function sanitizeInitiator(initiator, includeSensitive) {
   };
 }
 
-export function getNetworkExchange(id, options = {}) {
+export async function getNetworkExchange(id, options = {}) {
   if (!capture) throw new Error('NO_NETWORK_CAPTURE');
   const record = capture.records.find((item) => item.id === id);
   if (!record) throw new Error('NETWORK_REQUEST_NOT_FOUND');
+  const pendingBodies = [record.requestBodyPromise, record.responseBodyPromise].filter(Boolean);
+  if (pendingBodies.length) {
+    await Promise.race([
+      Promise.allSettled(pendingBodies),
+      new Promise((resolve) => setTimeout(resolve, 750))
+    ]);
+  }
   const includeSensitive = options.includeSensitive === true;
   const includeBodies = options.includeBodies !== false;
   const requestContentType = headerValue(record.request.headers, 'content-type');
@@ -642,8 +818,12 @@ export function getNetworkExchange(id, options = {}) {
   const blockedCookies = blockedResponseCookieItems(record).map((item) => responseCookieView(item, includeSensitive));
   const requestExtraHeaders = Object.assign({}, ...record.requestExtraInfos.map((item) => normalizeHeaders(item.headers)));
   const responseExtraHeaders = Object.assign({}, ...record.responseExtraInfos.map((item) => normalizeHeaders(item.headers)));
-  const requestBody = includeBodies ? sanitizeBody(record.request.postData, requestContentType, includeSensitive) : undefined;
-  const responseBody = includeBodies ? sanitizeBody(record.responseBody?.text, responseContentType, includeSensitive) : undefined;
+  const requestBodyView = includeBodies
+    ? sanitizeBodyView(record.request.postData, requestContentType, includeSensitive)
+    : { text: undefined };
+  const responseBodyView = includeBodies
+    ? sanitizeBodyView(record.responseBody?.text, responseContentType, includeSensitive)
+    : { text: undefined };
 
   return {
     capture: networkCaptureStatus(),
@@ -660,10 +840,12 @@ export function getNetworkExchange(id, options = {}) {
       contentType: requestContentType,
       format: inferFormat(requestContentType, record.request.postData, record.request.url),
       hasBody: record.request.hasPostData,
-      body: requestBody,
+      body: requestBodyView.text,
+      bodyOmittedReason: requestBodyView.omittedReason,
       capturedBodyBytes: record.request.postDataBytes,
       bodyTruncated: record.request.postDataTruncated,
       bodyCaptureError: record.request.postDataError,
+      bodyState: record.requestBodyState,
       referrerPolicy: record.request.referrerPolicy,
       initialPriority: record.request.initialPriority
     },
@@ -678,10 +860,12 @@ export function getNetworkExchange(id, options = {}) {
       charset: record.response.charset,
       contentType: responseContentType,
       format: record.kind === 'websocket' ? 'websocket-frames' : inferFormat(responseContentType, record.responseBody?.text, record.request.url),
-      body: responseBody,
+      body: responseBodyView.text,
+      bodyOmittedReason: responseBodyView.omittedReason,
       capturedBodyBytes: record.responseBody?.bytes || 0,
       bodyTruncated: record.responseBody?.truncated === true,
       bodyCaptureError: record.responseBody?.error,
+      bodyState: record.responseBodyState,
       encodedDataLength: record.encodedDataLength || record.response.encodedDataLength,
       remoteIPAddress: record.response.remoteIPAddress,
       remotePort: record.response.remotePort,

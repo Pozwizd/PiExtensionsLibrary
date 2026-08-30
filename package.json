@@ -1,11 +1,19 @@
 {
   "name": "@local/pi-extensions-library",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "description": "Local pi products, including the modular Chrome Active Tab Inspector",
   "keywords": ["pi-package"],
+  "scripts": {
+    "test": "npm run test:bridge && npm run test:extension",
+    "test:bridge": "npm test --prefix chrome-network-inspector/bridge",
+    "test:extension": "node --test chrome-network-inspector/extension/test/*.test.mjs"
+  },
   "pi": {
     "extensions": ["./chrome-network-inspector/index.ts"]
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",

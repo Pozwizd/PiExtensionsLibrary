@@ -21,7 +21,7 @@ chrome-network-inspector/
 Поток данных:
 
 ```text
-pi agent → pi extension → HTTP bridge → WebSocket → Chrome extension → active tab
+pi agent → pi extension → authenticated HTTP bridge → authenticated WebSocket → Chrome extension → selected tab
 ```
 
 Подробное описание: [`chrome-network-inspector/README.md`](chrome-network-inspector/README.md).
@@ -48,12 +48,13 @@ Local-path packages are loaded directly without copying. Updates become active a
 
 ## Quick start for Chrome Active Tab Inspector
 
-Install and start the bridge:
+Install package dependencies:
 
 ```bash
-npm ci --prefix chrome-network-inspector/bridge
-npm start --prefix chrome-network-inspector/bridge
+npm install
 ```
+
+Bridge запускается автоматически при старте pi-сессии или первом browser-tool вызове; держать отдельный терминал не требуется.
 
 Load this directory through `chrome://extensions` → **Load unpacked**:
 
@@ -61,7 +62,7 @@ Load this directory through `chrome://extensions` → **Load unpacked**:
 C:\Users\Admin\IdeaProjects\PiExtensionsLibrary\chrome-network-inspector\extension
 ```
 
-Then enable agent access in the extension popup and reload pi.
+Reload pi, вызовите `get_agent_access_status`, затем один раз вставьте токен из `~/.pi/agent/chrome-network-inspector/bridge-token` в popup расширения и включите agent access.
 
 ## Add another extension
 

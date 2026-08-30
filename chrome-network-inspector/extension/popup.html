@@ -38,8 +38,12 @@
       .status[data-enabled="true"] { color: #16803a; }
       .network[data-active="true"] { color: #16803a; }
       .bridge[data-state="connected"] { color: #16803a; }
-      .bridge[data-state="connecting"] { color: #b45309; }
-      .bridge[data-state="disconnected"] { color: #b42318; }
+      .bridge[data-state="connecting"],
+      .bridge[data-state="authenticating"],
+      .bridge[data-state="unpaired"] { color: #b45309; }
+      .bridge[data-state="disconnected"],
+      .bridge[data-state="auth-failed"],
+      .bridge[data-state="update-required"] { color: #b42318; }
 
       .bridge,
       .hint,
@@ -76,8 +80,22 @@
         white-space: nowrap;
       }
 
-      button {
+      button,
+      input[type="password"] {
+        box-sizing: border-box;
         width: 100%;
+      }
+
+      input[type="password"] {
+        margin-top: 8px;
+        padding: 8px 10px;
+        border: 1px solid color-mix(in srgb, currentColor 25%, transparent);
+        border-radius: 7px;
+        background: transparent;
+        color: inherit;
+      }
+
+      button {
         margin-top: 10px;
         padding: 8px 10px;
         border: 0;
@@ -154,6 +172,15 @@
 
     <div id="status" class="status" aria-live="polite"></div>
     <div id="bridge" class="bridge" aria-live="polite"></div>
+
+    <div class="tab-card">
+      <div class="tab-title">Pairing с локальным bridge</div>
+      <div class="hint">При первом запуске вставьте токен из файла <code>~/.pi/agent/chrome-network-inspector/bridge-token</code>. Он сохраняется только в локальном хранилище этого расширения.</div>
+      <input id="pairing-token" type="password" autocomplete="off" placeholder="64-символьный pairing token" aria-label="Pairing token локального bridge" />
+      <button id="pairing-save" type="button">Сохранить pairing token</button>
+      <button id="pairing-clear" type="button">Удалить pairing token</button>
+      <div id="pairing-status" class="result" aria-live="polite"></div>
+    </div>
 
     <div class="tab-card">
       <div id="tab-title" class="tab-title">Определение активной вкладки…</div>

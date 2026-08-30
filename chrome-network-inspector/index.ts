@@ -1,3 +1,9 @@
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   formatSize,
   truncateHead,
@@ -5,11 +11,23 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
-const BRIDGE_HTTP_URL = process.env.CHROME_AGENT_BRIDGE_URL ?? "http://127.0.0.1:17374";
+const DEFAULT_BRIDGE_HTTP_URL = "http://127.0.0.1:17374";
+const BRIDGE_HTTP_URL = process.env.CHROME_AGENT_BRIDGE_URL ?? DEFAULT_BRIDGE_HTTP_URL;
 const REQUEST_TIMEOUT_MS = readPositiveInteger(process.env.CHROME_AGENT_BRIDGE_TIMEOUT_MS, 23_000);
 const PAGE_TEXT_MAX_BYTES = 42 * 1024;
 const TOOL_OUTPUT_MAX_BYTES = 48 * 1024;
 const TOOL_OUTPUT_MAX_LINES = 2_000;
+const BRIDGE_PROTOCOL_VERSION = 3;
+const BRIDGE_START_TIMEOUT_MS = 6_000;
+const BRIDGE_SERVER_PATH = fileURLToPath(new URL("./bridge/server.mjs", import.meta.url));
+const BRIDGE_TOKEN_FILE =
+  process.env.CHROME_AGENT_BRIDGE_TOKEN_FILE ?? join(homedir(), ".pi", "agent", "chrome-network-inspector", "bridge-token");
+const BRIDGE_AUTOSTART =
+  process.env.CHROME_AGENT_BRIDGE_AUTOSTART !== "0" && BRIDGE_HTTP_URL === DEFAULT_BRIDGE_HTTP_URL;
+
+let cachedBridgeToken: string | undefined;
+let bridgeStartPromise: Promise<void> | undefined;
+let bridgeLastVerifiedAt = 0;
 
 type JsonObject = Record<string, unknown>;
 
@@ -23,6 +41,125 @@ function bridgeUrl(path: string) {
   return new URL(path.replace(/^\//, ""), base);
 }
 
+function nodeErrorCode(error: unknown) {
+  return error && typeof error === "object" && "code" in error ? String((error as { code?: unknown }).code || "") : "";
+}
+
+async function getBridgeToken() {
+  if (cachedBridgeToken) return cachedBridgeToken;
+  const configured = String(process.env.CHROME_AGENT_BRIDGE_TOKEN || "").trim();
+  if (configured) {
+    if (configured.length < 32 || configured.length > 512) {
+      throw new Error("CHROME_AGENT_BRIDGE_TOKEN must contain between 32 and 512 characters.");
+    }
+    cachedBridgeToken = configured;
+    return configured;
+  }
+
+  try {
+    const existing = (await readFile(BRIDGE_TOKEN_FILE, "utf8")).trim();
+    if (existing.length < 32 || existing.length > 512) throw new Error("BRIDGE_TOKEN_FILE_INVALID");
+    cachedBridgeToken = existing;
+    return existing;
+  } catch (error) {
+    if (nodeErrorCode(error) !== "ENOENT") throw error;
+  }
+
+  const generated = randomBytes(32).toString("hex");
+  await mkdir(dirname(BRIDGE_TOKEN_FILE), { recursive: true, mode: 0o700 });
+  try {
+    await writeFile(BRIDGE_TOKEN_FILE, `${generated}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    await chmod(BRIDGE_TOKEN_FILE, 0o600).catch(() => {});
+    cachedBridgeToken = generated;
+    return generated;
+  } catch (error) {
+    if (nodeErrorCode(error) !== "EEXIST") throw error;
+    const existing = (await readFile(BRIDGE_TOKEN_FILE, "utf8")).trim();
+    if (existing.length < 32 || existing.length > 512) throw new Error("BRIDGE_TOKEN_FILE_INVALID");
+    cachedBridgeToken = existing;
+    return existing;
+  }
+}
+
+async function probeBridge(token: string, signal?: AbortSignal) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 900);
+  const onAbort = () => controller.abort();
+  signal?.addEventListener("abort", onAbort, { once: true });
+  try {
+    const response = await fetch(bridgeUrl("/status"), {
+      headers: { accept: "application/json", authorization: `Bearer ${token}` },
+      cache: "no-store",
+      signal: controller.signal,
+    });
+    if (response.status === 401) throw new Error("BRIDGE_AUTH_FAILED");
+    if (!response.ok) return false;
+    const status = (await response.json().catch(() => null)) as JsonObject | null;
+    if (status?.bridgeProtocolVersion !== BRIDGE_PROTOCOL_VERSION) throw new Error("BRIDGE_UPDATE_REQUIRED");
+    bridgeLastVerifiedAt = Date.now();
+    return true;
+  } catch (error) {
+    if (signal?.aborted) throw new Error("Browser page request was cancelled.");
+    if (error instanceof Error && ["BRIDGE_AUTH_FAILED", "BRIDGE_UPDATE_REQUIRED"].includes(error.message)) throw error;
+    return false;
+  } finally {
+    clearTimeout(timeout);
+    signal?.removeEventListener("abort", onAbort);
+  }
+}
+
+function sleep(ms: number, signal?: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    const cleanup = () => signal?.removeEventListener("abort", onAbort);
+    const timer = setTimeout(() => {
+      cleanup();
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      cleanup();
+      reject(new Error("Browser page request was cancelled."));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) onAbort();
+  });
+}
+
+async function ensureBridgeRunning(signal?: AbortSignal) {
+  if (Date.now() - bridgeLastVerifiedAt < 2_000) return;
+  const token = await getBridgeToken();
+  if (await probeBridge(token, signal)) return;
+  if (!BRIDGE_AUTOSTART) return;
+
+  if (!bridgeStartPromise) {
+    bridgeStartPromise = (async () => {
+      const child = spawn(process.execPath, [BRIDGE_SERVER_PATH], {
+        cwd: dirname(BRIDGE_SERVER_PATH),
+        detached: true,
+        stdio: "ignore",
+        windowsHide: true,
+        env: {
+          ...process.env,
+          CHROME_AGENT_BRIDGE_TOKEN: token,
+          CHROME_AGENT_BRIDGE_TOKEN_FILE: BRIDGE_TOKEN_FILE,
+        },
+      });
+      child.once("error", () => {});
+      child.unref();
+
+      const deadline = Date.now() + BRIDGE_START_TIMEOUT_MS;
+      while (Date.now() < deadline) {
+        if (await probeBridge(token, signal)) return;
+        await sleep(150, signal);
+      }
+      throw new Error(`Bridge did not start within ${BRIDGE_START_TIMEOUT_MS}ms.`);
+    })().finally(() => {
+      bridgeStartPromise = undefined;
+    });
+  }
+  await bridgeStartPromise;
+}
+
 function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
@@ -30,13 +167,20 @@ function errorMessage(error: unknown) {
 function actionableBridgeError(message: string) {
   const guidance: Record<string, string> = {
     EXTENSION_NOT_CONNECTED:
-      "Chrome extension is not connected. Start the bridge, load Agent Page Text Access in Chrome, and enable its toggle.",
+      "Chrome extension did not reconnect within 10 seconds. Open its popup once to wake it, confirm pairing/access, and retry; the bridge itself does not need manual startup.",
     EXTENSION_DISCONNECTED: "Chrome extension disconnected while reading the page. Re-enable it and retry.",
     EXTENSION_TIMEOUT: "Chrome extension did not answer before the bridge timeout.",
+    BRIDGE_AUTH_REQUIRED: "Browser bridge authentication is required. Pair the Chrome extension with the local token.",
+    BRIDGE_AUTH_FAILED: "Browser bridge rejected the pairing token. Update the token in the Chrome extension popup.",
+    BRIDGE_UPDATE_REQUIRED: "The running browser bridge is an older incompatible version. Stop it once and retry so pi can start the updated bridge.",
     ACCESS_DISABLED: "Browser page access is disabled. Enable the toggle in Agent Page Text Access.",
     NO_ACTIVE_TAB: "Chrome has no readable active tab.",
     NO_READABLE_ACTIVE_TAB: "The focused surface is an AWS helper page and no safe AWS Console tab was found in that window.",
-    UNSUPPORTED_PAGE: "The active tab is restricted and cannot be read (for example, a chrome:// page).",
+    UNSUPPORTED_PAGE: "The selected tab is restricted and cannot be read (for example, a chrome:// page).",
+    TAB_NOT_FOUND: "The selected Chrome tab no longer exists.",
+    INVALID_TAB_ID: "Chrome tabId must be a non-negative integer.",
+    SNAPSHOT_EXPIRED: "The browser snapshot expired. Read the tab again without snapshotId to create a new snapshot.",
+    SNAPSHOT_TAB_MISMATCH: "The snapshot belongs to a different Chrome tab.",
   };
 
   return guidance[message] ?? message;
@@ -57,9 +201,11 @@ async function callBridge(
   signal?.addEventListener("abort", onAbort, { once: true });
 
   try {
+    await ensureBridgeRunning(signal);
+    const token = await getBridgeToken();
     const response = await fetch(bridgeUrl(path), {
       method: options.method ?? "GET",
-      headers: { accept: "application/json" },
+      headers: { accept: "application/json", authorization: `Bearer ${token}` },
       signal: controller.signal,
     });
     const body = await response.text();
@@ -90,10 +236,12 @@ async function callBridge(
       throw new Error(`Bridge request timed out after ${REQUEST_TIMEOUT_MS}ms.`);
     }
     if (error instanceof TypeError) {
+      bridgeLastVerifiedAt = 0;
       throw new Error(
-        `Cannot reach the browser bridge at ${BRIDGE_HTTP_URL}. Run npm run bridge:restart in C:/Users/Admin/IdeaProjects/ChromeExtensionsLibrary.`,
+        `Cannot reach the browser bridge at ${BRIDGE_HTTP_URL}. Automatic startup failed; run npm start --prefix chrome-network-inspector/bridge once for diagnostics.`,
       );
     }
+    if (error instanceof Error) throw new Error(actionableBridgeError(error.message));
     throw error;
   } finally {
     clearTimeout(timeout);
@@ -155,7 +303,94 @@ function queryPath(path: string, values: Record<string, string | number | boolea
   return encoded ? `${path}?${encoded}` : path;
 }
 
+function tabTextToolResult(data: JsonObject) {
+  const sourceText = typeof data.text === "string" ? data.text : "";
+  const offset = optionalNumber(data.offset) ?? 0;
+  const sourceTextLength = optionalNumber(data.sourceTextLength) ?? sourceText.length;
+  const initialPage = truncateHead(sourceText, {
+    maxLines: TOOL_OUTPUT_MAX_LINES - 20,
+    maxBytes: PAGE_TEXT_MAX_BYTES,
+  });
+  const page = initialPage.firstLineExceedsLimit
+    ? (() => {
+        const content = utf8Prefix(sourceText, PAGE_TEXT_MAX_BYTES);
+        return {
+          ...initialPage,
+          content,
+          outputLines: content ? 1 : 0,
+          outputBytes: Buffer.byteLength(content, "utf8"),
+        };
+      })()
+    : initialPage;
+  const consumedChars = page.content.length;
+  const nextOffset = offset + consumedChars < sourceTextLength ? offset + consumedChars : undefined;
+  const sourceWasTruncated = data.truncated === true;
+  const sourceTruncationReasons = Array.isArray(data.truncationReasons)
+    ? data.truncationReasons.filter((value): value is string => typeof value === "string")
+    : [];
+
+  const header = [
+    `[browser-tab] ${oneLine(data.title, 500) || "(untitled)"}`,
+    `[tab-id] ${optionalNumber(data.tabId) ?? "unknown"}`,
+    `[snapshot-id] ${oneLine(data.snapshotId, 200) || "unknown"}`,
+    `[url] ${oneLine(data.url, 2_000) || "(unknown)"}`,
+    `[range] ${offset}-${offset + consumedChars} of ${sourceTextLength} characters`,
+    "",
+  ].join("\n");
+  const notices: string[] = [];
+  if (nextOffset !== undefined) {
+    notices.push(`[output truncated; call again with snapshotId=${String(data.snapshotId)} and offset=${nextOffset}]`);
+  }
+  if (sourceWasTruncated) {
+    const reasonText = sourceTruncationReasons.length ? `: ${sourceTruncationReasons.join(", ")}` : "";
+    notices.push(`[the Chrome extractor reported that the page snapshot itself was truncated${reasonText}]`);
+  }
+
+  const output = `${header}${page.content || "(No readable page text.)"}${
+    notices.length ? `\n\n${notices.join("\n")}` : ""
+  }`;
+  const safeOutput = truncateHead(output, {
+    maxLines: TOOL_OUTPUT_MAX_LINES,
+    maxBytes: TOOL_OUTPUT_MAX_BYTES,
+  });
+
+  return {
+    content: [{ type: "text" as const, text: safeOutput.content }],
+    details: {
+      snapshotId: typeof data.snapshotId === "string" ? data.snapshotId : undefined,
+      tabId: optionalNumber(data.tabId),
+      windowId: optionalNumber(data.windowId),
+      url: typeof data.url === "string" ? data.url : undefined,
+      title: typeof data.title === "string" ? data.title : undefined,
+      capturedAt: typeof data.capturedAt === "string" ? data.capturedAt : undefined,
+      expiresAt: typeof data.expiresAt === "string" ? data.expiresAt : undefined,
+      textMode: typeof data.textMode === "string" ? data.textMode : undefined,
+      sourceTextLength,
+      offset,
+      returnedCharacters: consumedChars,
+      returnedBytes: page.outputBytes,
+      nextOffset,
+      truncated: nextOffset !== undefined || page.truncated || safeOutput.truncated || sourceWasTruncated,
+      truncatedBy: page.truncatedBy,
+      sourceWasTruncated,
+      sourceTruncationReasons,
+      extraction: data.extraction,
+      frameCount: optionalNumber(data.frameCount),
+      usefulFrameCount: optionalNumber(data.usefulFrameCount),
+      skippedNoisyFrameCount: optionalNumber(data.skippedNoisyFrameCount),
+      stats: data.stats,
+      outputSize: formatSize(safeOutput.outputBytes),
+    },
+  };
+}
+
 export default function chromeActiveTabText(pi: ExtensionAPI) {
+  pi.on("session_start", (_event, ctx) => {
+    void ensureBridgeRunning().catch((error) => {
+      if (ctx.hasUI) ctx.ui.notify(`Chrome bridge auto-start failed: ${errorMessage(error)}`, "warning");
+    });
+  });
+
   pi.registerTool({
     name: "get_active_tab_text",
     label: "Read active browser tab",
@@ -175,87 +410,101 @@ export default function chromeActiveTabText(pi: ExtensionAPI) {
           Type.Integer({
             minimum: 1_000,
             maximum: 100_000,
-            description: "Maximum source characters to consider before the 48KB output safety limit. Default: 40000.",
+            description: "Maximum snapshot characters to return before the 48KB output safety limit. Default: 40000.",
           }),
+        ),
+        snapshotId: Type.Optional(
+          Type.String({ description: "Snapshot id returned by an earlier call. Reuse it with offset for stable pagination." }),
         ),
       },
       { additionalProperties: false },
     ),
     async execute(_toolCallId, params, signal) {
-      const data = await callBridge("/get_active_tab_text", signal);
-      const sourceText = typeof data.text === "string" ? data.text : "";
-      const offset = Math.min(params.offset ?? 0, sourceText.length);
-      const maxChars = params.maxChars ?? 40_000;
-      const candidate = sourceText.slice(offset, offset + maxChars);
-      const initialPage = truncateHead(candidate, {
-        maxLines: TOOL_OUTPUT_MAX_LINES - 20,
-        maxBytes: PAGE_TEXT_MAX_BYTES,
+      const path = queryPath("/tab/text", {
+        offset: params.offset ?? 0,
+        maxChars: params.maxChars ?? 40_000,
+        snapshotId: params.snapshotId,
       });
-      const page = initialPage.firstLineExceedsLimit
-        ? (() => {
-            const content = utf8Prefix(candidate, PAGE_TEXT_MAX_BYTES);
-            return {
-              ...initialPage,
-              content,
-              outputLines: content ? 1 : 0,
-              outputBytes: Buffer.byteLength(content, "utf8"),
-            };
-          })()
-        : initialPage;
-      const consumedChars = page.content.length;
-      const nextOffset = offset + consumedChars < sourceText.length ? offset + consumedChars : undefined;
-      const sourceWasTruncated = data.truncated === true;
-      const sourceTruncationReasons = Array.isArray(data.truncationReasons)
-        ? data.truncationReasons.filter((value): value is string => typeof value === "string")
+      return tabTextToolResult(await callBridge(path, signal));
+    },
+  });
+
+  pi.registerTool({
+    name: "list_browser_tabs",
+    label: "List readable browser tabs",
+    description:
+      "List readable Chrome tabs with stable tab ids, window ids, sanitized URLs, titles, and active/discarded state. " +
+      "Use get_browser_tab_text with a returned tabId to read a specific tab without changing Chrome focus.",
+    promptSnippet: "List readable Chrome tabs before inspecting a non-active tab",
+    promptGuidelines: [
+      "Use list_browser_tabs when the user asks about a Chrome tab that may not currently be active.",
+    ],
+    parameters: Type.Object({}, { additionalProperties: false }),
+    async execute(_toolCallId, _params, signal) {
+      const data = await callBridge("/tabs", signal);
+      const tabs = Array.isArray(data.tabs)
+        ? data.tabs.filter((value): value is JsonObject => !!value && typeof value === "object" && !Array.isArray(value))
         : [];
-
-      const header = [
-        `[browser-tab] ${oneLine(data.title, 500) || "(untitled)"}`,
-        `[url] ${oneLine(data.url, 2_000) || "(unknown)"}`,
-        `[range] ${offset}-${offset + consumedChars} of ${sourceText.length} characters`,
-        "",
-      ].join("\n");
-      const notices: string[] = [];
-
-      if (nextOffset !== undefined) {
-        notices.push(`[output truncated; call again with offset=${nextOffset}]`);
+      const lines = [`[browser-tabs] ${tabs.length} readable tab(s)`, ""];
+      for (const tab of tabs) {
+        const states = [
+          tab.active === true ? "active" : "background",
+          tab.pinned === true ? "pinned" : "",
+          tab.audible === true ? "audible" : "",
+          tab.discarded === true ? "discarded" : "",
+        ].filter(Boolean);
+        lines.push(
+          `[tab tabId=${optionalNumber(tab.tabId) ?? "unknown"} windowId=${optionalNumber(tab.windowId) ?? "unknown"} ${states.join(" ")}] ${oneLine(tab.title, 500) || "(untitled)"}`,
+          `  ${oneLine(tab.url, 2_000) || "(unknown URL)"}`,
+        );
       }
-      if (sourceWasTruncated) {
-        const reasonText = sourceTruncationReasons.length ? `: ${sourceTruncationReasons.join(", ")}` : "";
-        notices.push(`[the Chrome extractor reported that the page snapshot itself was truncated${reasonText}]`);
-      }
-
-      const output = `${header}${page.content || "(No readable page text.)"}${
-        notices.length ? `\n\n${notices.join("\n")}` : ""
-      }`;
-      const safeOutput = truncateHead(output, {
+      const output = truncateHead(lines.join("\n"), {
         maxLines: TOOL_OUTPUT_MAX_LINES,
         maxBytes: TOOL_OUTPUT_MAX_BYTES,
       });
-
       return {
-        content: [{ type: "text", text: safeOutput.content }],
-        details: {
-          url: typeof data.url === "string" ? data.url : undefined,
-          title: typeof data.title === "string" ? data.title : undefined,
-          textMode: typeof data.textMode === "string" ? data.textMode : undefined,
-          sourceTextLength: sourceText.length,
-          offset,
-          returnedCharacters: consumedChars,
-          returnedBytes: page.outputBytes,
-          nextOffset,
-          truncated: nextOffset !== undefined || page.truncated || safeOutput.truncated || sourceWasTruncated,
-          truncatedBy: page.truncatedBy,
-          sourceWasTruncated,
-          sourceTruncationReasons,
-          extraction: data.extraction,
-          frameCount: optionalNumber(data.frameCount),
-          usefulFrameCount: optionalNumber(data.usefulFrameCount),
-          skippedNoisyFrameCount: optionalNumber(data.skippedNoisyFrameCount),
-          stats: data.stats,
-          outputSize: formatSize(safeOutput.outputBytes),
-        },
+        content: [{ type: "text", text: output.content }],
+        details: { tabCount: tabs.length, truncated: output.truncated },
       };
+    },
+  });
+
+  pi.registerTool({
+    name: "get_browser_tab_text",
+    label: "Read selected browser tab",
+    description:
+      "Read an accessibility-style text snapshot from a specific readable Chrome tab. Returns a short-lived snapshotId for stable pagination. " +
+      "Use offset with the same snapshotId to continue without re-reading a changing page.",
+    promptSnippet: "Read a specific Chrome tab by tabId using a stable short-lived snapshot",
+    promptGuidelines: [
+      "Call list_browser_tabs before get_browser_tab_text when the target tabId is unknown.",
+      "When get_browser_tab_text returns nextOffset, reuse both snapshotId and nextOffset to continue the same frozen snapshot.",
+    ],
+    parameters: Type.Object(
+      {
+        tabId: Type.Integer({ minimum: 0, description: "Chrome tab id returned by list_browser_tabs." }),
+        offset: Type.Optional(Type.Integer({ minimum: 0, description: "Character offset in the frozen snapshot." })),
+        maxChars: Type.Optional(
+          Type.Integer({
+            minimum: 1_000,
+            maximum: 100_000,
+            description: "Maximum snapshot characters before the 48KB output safety limit. Default: 40000.",
+          }),
+        ),
+        snapshotId: Type.Optional(
+          Type.String({ description: "Snapshot id returned by an earlier call for this tab." }),
+        ),
+      },
+      { additionalProperties: false },
+    ),
+    async execute(_toolCallId, params, signal) {
+      const path = queryPath("/tab/text", {
+        tabId: requiredNonNegativeInteger(params.tabId, "tabId"),
+        offset: params.offset ?? 0,
+        maxChars: params.maxChars ?? 40_000,
+        snapshotId: params.snapshotId,
+      });
+      return tabTextToolResult(await callBridge(path, signal));
     },
   });
 
@@ -401,7 +650,8 @@ export default function chromeActiveTabText(pi: ExtensionAPI) {
     description:
       "Start an explicit in-memory Chrome DevTools Network capture for the currently active tab. " +
       "Captures HTTP request/response metadata, request and textual response bodies, cookie metadata, SSE messages, and WebSocket frames. " +
-      "Chrome shows a debugging banner while capture is active. Existing captured data is replaced.",
+      "Chrome shows a debugging banner while capture is active. Existing captured data is replaced. " +
+      "Capture auto-stops at its TTL, when the tab closes, or when it navigates to another origin.",
     promptSnippet: "Start explicit HTTP/SSE/WebSocket capture for the active Chrome tab",
     promptGuidelines: [
       "Use start_active_tab_network_capture before asking the user to perform the browser action whose request must be inspected.",
@@ -418,6 +668,13 @@ export default function chromeActiveTabText(pi: ExtensionAPI) {
             description: "Maximum captured bytes per request or textual response body. Default: 524288.",
           }),
         ),
+        captureTtlMs: Type.Optional(
+          Type.Integer({
+            minimum: 60_000,
+            maximum: 3_600_000,
+            description: "Absolute capture lifetime in milliseconds. Default: 600000 (10 minutes).",
+          }),
+        ),
       },
       { additionalProperties: false },
     ),
@@ -425,6 +682,7 @@ export default function chromeActiveTabText(pi: ExtensionAPI) {
       const path = queryPath("/network/start", {
         maxRequests: params.maxRequests,
         maxBodyBytes: params.maxBodyBytes,
+        captureTtlMs: params.captureTtlMs,
       });
       const data = await callBridge(path, signal, { method: "POST" });
       return {
@@ -438,6 +696,7 @@ export default function chromeActiveTabText(pi: ExtensionAPI) {
           captureId: typeof data.captureId === "string" ? data.captureId : undefined,
           active: data.active === true,
           startedAt: typeof data.startedAt === "string" ? data.startedAt : undefined,
+          expiresAt: typeof data.expiresAt === "string" ? data.expiresAt : undefined,
         },
       };
     },
@@ -500,7 +759,8 @@ export default function chromeActiveTabText(pi: ExtensionAPI) {
     label: "Inspect browser network exchange",
     description:
       "Inspect one captured browser exchange by id. Returns request method/URL/headers/body/cookies and response status/headers/body/MIME/protocol/timing/security, " +
-      "plus SSE messages or WebSocket frames. Output is bounded to 48KB. Sensitive values are redacted unless includeSensitive=true.",
+      "plus SSE messages or WebSocket frames. Output is bounded to 48KB. Sensitive values are redacted unless includeSensitive=true; " +
+      "unsupported body formats are omitted with bodyOmittedReason rather than returned raw.",
     promptSnippet: "Inspect one captured browser request and response in detail",
     promptGuidelines: [
       "Set get_active_tab_network_exchange includeSensitive=true only when the user explicitly asks to expose cookie values, authorization headers, tokens, or other credentials; otherwise keep redaction enabled.",
@@ -569,6 +829,8 @@ export default function chromeActiveTabText(pi: ExtensionAPI) {
         status = {
           bridgeReachable: true,
           bridgeUrl: BRIDGE_HTTP_URL,
+          pairingTokenFile: BRIDGE_TOKEN_FILE,
+          autoStart: BRIDGE_AUTOSTART,
           connected: data.connected === true,
           enabled: data.enabled === true,
         };
@@ -577,6 +839,8 @@ export default function chromeActiveTabText(pi: ExtensionAPI) {
         status = {
           bridgeReachable: false,
           bridgeUrl: BRIDGE_HTTP_URL,
+          pairingTokenFile: BRIDGE_TOKEN_FILE,
+          autoStart: BRIDGE_AUTOSTART,
           connected: false,
           enabled: false,
           error: errorMessage(error),

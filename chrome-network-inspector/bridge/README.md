@@ -4,19 +4,13 @@ Bridge-модуль продукта [Chrome Active Tab Inspector](../README.md)
 
 ## Запуск
 
-Из корня `PiExtensionsLibrary`:
+В нормальном режиме bridge запускается автоматически при старте pi-сессии или первом browser-tool вызове. Ручной запуск нужен только для диагностики:
 
 ```bash
-npm ci --prefix chrome-network-inspector/bridge
 npm start --prefix chrome-network-inspector/bridge
 ```
 
-Или непосредственно из этой директории:
-
-```bash
-npm ci
-npm start
-```
+При установке pi package зависимость `ws` устанавливается из корневого `package.json`. Для отдельного запуска только bridge можно выполнить `npm install` внутри этой директории.
 
 Endpoints:
 
@@ -25,12 +19,26 @@ Endpoints:
 
 Порты можно изменить через `CHROME_AGENT_WS_PORT` и `CHROME_AGENT_HTTP_PORT`.
 
+## Pairing и аутентификация
+
+При первом запуске создаётся 256-битный токен:
+
+```text
+~/.pi/agent/chrome-network-inspector/bridge-token
+```
+
+Все HTTP endpoints требуют заголовок `Authorization: Bearer <token>`. WebSocket принимает только `chrome-extension://` origin и требует первым сообщением `AUTH` с тем же токеном. До успешного handshake соединение не может заменить активный extension socket.
+
+Путь токена можно переопределить `CHROME_AGENT_BRIDGE_TOKEN_FILE`, сам токен — `CHROME_AGENT_BRIDGE_TOKEN`, а точный разрешённый origin — `CHROME_AGENT_EXTENSION_ORIGIN`.
+
 ## HTTP API
 
 Page inspection:
 
 - `GET /status`
-- `GET /get_active_tab_text`
+- `GET /tabs`
+- `GET /tab/text?tabId=<id>&snapshotId=<id>&offset=0&maxChars=40000`
+- `GET /get_active_tab_text` — legacy compatibility endpoint
 - `GET /get_active_tab_images`
 - `GET /get_active_tab_image?frameId=<id>&index=<index>`
 - `GET /capture_active_tab`
@@ -48,6 +56,7 @@ Bridge не записывает request/response bodies, cookie values или i
 ## Безопасность
 
 - HTTP и WebSocket серверы привязаны к `127.0.0.1`.
+- HTTP защищён bearer token; WebSocket — origin validation, payload limit и authenticated handshake.
 - Network capture запускается и останавливается явно.
 - Sensitive redaction выполняется в Chrome extension до передачи exchange в bridge, кроме явно запрошенного `includeSensitive=true`.
-- Pairing/authentication для loopback WebSocket пока не реализован; не публикуйте порты и не запускайте bridge на shared/untrusted machine.
+- Токен хранится в профиле пользователя и не логируется. Loopback endpoints всё равно не следует публиковать наружу.

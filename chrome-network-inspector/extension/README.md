@@ -7,6 +7,8 @@ Chrome extension для управляемого доступа pi-агента 
 ### On-demand page inspection
 
 - accessibility-style outline видимого DOM и open Shadow DOM;
+- список читаемых вкладок и чтение выбранной вкладки по `tabId`;
+- короткоживущие текстовые snapshots для стабильной пагинации;
 - headings, text, links, controls, tables, tree items и ARIA landmarks;
 - inventory изображений и получение выбранного PNG/JPEG/WebP/GIF;
 - PNG screenshot только видимой области активной вкладки;
@@ -27,7 +29,7 @@ Chrome extension для управляемого доступа pi-агента 
 - initiator stack;
 - автоматическое определение JSON/GraphQL/form/multipart/XML/text/SSE/binary формата.
 
-Capture хранится только в памяти. По умолчанию сохраняется до 500 exchanges и до 512 KiB на request/response body.
+Capture хранится только в памяти. По умолчанию сохраняется до 500 exchanges и до 512 KiB на request/response body. Запись автоматически прекращается через 10 минут, при закрытии вкладки или смене origin.
 
 ## Установка
 
@@ -35,12 +37,15 @@ Capture хранится только в памяти. По умолчанию �
 2. Включите **Developer mode**.
 3. Нажмите **Load unpacked**.
 4. Выберите эту папку.
-5. Откройте popup и включите доступ.
+5. Сначала вызовите в pi `get_agent_access_status`, чтобы автоматически запустить bridge.
+6. Скопируйте `~/.pi/agent/chrome-network-inspector/bridge-token` в поле pairing popup.
+7. Сохраните pairing token и включите доступ.
 
 Permission `debugger` необходим только для явно запущенной сетевой записи. Chrome показывает debugging banner до остановки записи.
 
 ## Popup
 
+- одноразовый pairing token для защищённого bridge;
 - общий ON/OFF доступ агента;
 - состояние bridge;
 - проверка чтения текущей вкладки;
@@ -52,7 +57,9 @@ Permission `debugger` необходим только для явно запущ
 
 Page operations:
 
-- `GET_ACTIVE_TAB_TEXT`
+- `GET_TABS`
+- `GET_TAB_TEXT`
+- `GET_ACTIVE_TAB_TEXT` — legacy compatibility
 - `GET_ACTIVE_TAB_IMAGES`
 - `GET_ACTIVE_TAB_IMAGE`
 - `CAPTURE_ACTIVE_TAB`
@@ -68,10 +75,10 @@ Network operations:
 ## Безопасность
 
 - Capture выключен по умолчанию и запускается отдельно.
-- Без sensitive-режима cookie values, authentication headers, secret-like URL/body fields и Set-Cookie скрываются.
+- Без sensitive-режима cookie values, authentication headers, secret-like URL/body fields и Set-Cookie скрываются; неподдерживаемые body fail closed и возвращают `bodyOmittedReason`.
 - Binary response bodies не извлекаются.
-- Bridge доступен только через loopback.
-- Не оставляйте capture включённым после анализа.
+- Bridge доступен только через loopback, проверяет pairing token и extension origin.
+- Capture имеет TTL и останавливается при смене origin; после анализа его всё равно рекомендуется остановить явно.
 
 ## Известные ограничения
 

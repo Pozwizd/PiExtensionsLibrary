@@ -3,24 +3,24 @@
 Локальный продукт для управляемого анализа активной вкладки Chrome из pi. Он объединяет три самостоятельных модуля, которые работают как единая цепочка:
 
 ```text
-pi agent → pi extension → HTTP bridge → WebSocket → Chrome extension → active tab
+pi agent → authenticated HTTP → auto-started loopback bridge → authenticated WebSocket → Chrome extension → selected tab
 ```
 
 ## Модули продукта
 
 | Модуль | Расположение | Назначение |
 |---|---|---|
-| Pi adapter | `index.ts` | Регистрирует инструменты pi и преобразует их вызовы в HTTP-запросы к bridge. Ограничивает размер результата и формирует изображения для модели. |
-| Loopback bridge | `bridge/` | Связывает pi adapter с Chrome extension. Поднимает HTTP API на `127.0.0.1:17374` и WebSocket endpoint на `127.0.0.1:17373/extension`. |
-| Chrome MV3 extension | `extension/` | Читает активную вкладку, получает изображения и скриншоты, а также явно записывает HTTP/SSE/WebSocket-трафик через Chrome Debugger API. |
-
-Модули скопированы и собраны в общую структуру без изменения их исполняемого кода.
+| Pi adapter | `index.ts` | Регистрирует инструменты pi, автоматически запускает bridge при старте сессии или первом обращении, добавляет bearer authentication и ограничивает размер результата. |
+| Loopback bridge | `bridge/` | Связывает pi adapter с Chrome extension. Поднимает защищённый HTTP API на `127.0.0.1:17374` и authenticated WebSocket endpoint на `127.0.0.1:17373/extension`. |
+| Chrome MV3 extension | `extension/` | Читает активную или явно выбранную вкладку, хранит короткоживущие snapshots, получает изображения/скриншоты и явно записывает сетевой трафик через Chrome Debugger API. |
 
 ## Возможности
 
 ### Страница
 
 - accessibility-style представление видимого DOM и открытых Shadow DOM;
+- список читаемых вкладок и чтение конкретной вкладки по `tabId` без переключения фокуса;
+- стабильная пагинация через `snapshotId` с TTL две минуты;
 - текст, заголовки, ссылки, controls, таблицы, tree items и ARIA landmarks;
 - обработка доступных iframe;
 - список изображений и получение выбранного изображения;
@@ -38,32 +38,29 @@ pi agent → pi extension → HTTP bridge → WebSocket → Chrome extension →
 - WebSocket handshake и sent/received frames;
 - initiator stack, timing, cache, Service Worker и security metadata.
 
-По умолчанию значения cookies, Authorization, Set-Cookie и распознанные секреты скрываются. Sensitive-режим должен запрашиваться явно.
+По умолчанию значения cookies, Authorization, Set-Cookie и распознанные секреты скрываются. Неподдерживаемые или неразбираемые body в безопасном режиме не возвращаются (`bodyOmittedReason`). Sensitive-режим должен запрашиваться явно.
+
+Capture автоматически останавливается через 10 минут, при закрытии вкладки или переходе на другой origin. TTL можно задать при запуске в диапазоне от одной минуты до одного часа.
 
 ## Установка
 
-### 1. Установить зависимости bridge
+### 1. Установить зависимости
 
 Из корня `PiExtensionsLibrary`:
 
 ```bash
-npm ci --prefix chrome-network-inspector/bridge
+npm install
 ```
 
-### 2. Запустить bridge
+Bridge вручную запускать не требуется. Pi adapter поднимает его как локальный фоновый процесс при старте сессии (и повторяет попытку при первом browser-tool вызове) и повторно использует уже работающий экземпляр. Ручной режим остаётся доступен:
 
 ```bash
 npm start --prefix chrome-network-inspector/bridge
 ```
 
-Bridge слушает только loopback-интерфейс:
+Автозапуск можно отключить через `CHROME_AGENT_BRIDGE_AUTOSTART=0`. Интегрированный режим использует фиксированные loopback-порты 17373/17374. Переменные портов bridge предназначены только для отдельной диагностики: для полноценной смены портов необходимо также изменить URL в Chrome extension, а нестандартный `CHROME_AGENT_BRIDGE_URL` отключает автозапуск adapter.
 
-- WebSocket: `ws://127.0.0.1:17373/extension`
-- HTTP: `http://127.0.0.1:17374`
-
-Порты можно переопределить переменными `CHROME_AGENT_WS_PORT` и `CHROME_AGENT_HTTP_PORT`. Для pi adapter адрес HTTP bridge можно переопределить через `CHROME_AGENT_BRIDGE_URL`.
-
-### 3. Загрузить Chrome extension
+### 2. Загрузить Chrome extension
 
 1. Открыть `chrome://extensions`.
 2. Включить **Developer mode**.
@@ -74,11 +71,11 @@ Bridge слушает только loopback-интерфейс:
 C:\Users\Admin\IdeaProjects\PiExtensionsLibrary\chrome-network-inspector\extension
 ```
 
-5. Открыть popup расширения и включить доступ агента.
+5. Перезагрузить расширение после обновления файлов.
 
 Permission `debugger` используется только во время явно запущенной сетевой записи. Chrome показывает системную debugging-плашку до остановки записи.
 
-### 4. Подключить pi package
+### 3. Подключить pi package
 
 Добавить корень `PiExtensionsLibrary` в `.pi/settings.json` проекта:
 
@@ -92,11 +89,26 @@ Permission `debugger` используется только во время яв
 
 После изменения package выполнить `/reload` или перезапустить pi.
 
+### 4. Выполнить одноразовый pairing
+
+1. Вызвать `get_agent_access_status` — это автоматически запустит bridge и создаст токен.
+2. Открыть файл:
+
+```text
+~/.pi/agent/chrome-network-inspector/bridge-token
+```
+
+3. Вставить токен в popup Chrome extension и нажать **Сохранить pairing token**.
+4. Включить доступ агента.
+
+Токен не передаётся модели и сохраняется в `chrome.storage.local`. Повторять pairing после обычного перезапуска не нужно. Bridge ожидает authenticated-подключение расширения до 10 секунд перед отказом запроса. Если Chrome успел усыпить MV3 service worker после потери bridge, достаточно открыть popup расширения один раз и повторить tool-вызов; вручную запускать bridge не требуется.
+
 ## Инструменты pi
 
 Продукт регистрирует инструменты для:
 
-- чтения текста активной вкладки;
+- списка читаемых вкладок и чтения выбранной вкладки;
+- чтения текста активной вкладки со стабильной snapshot-пагинацией;
 - перечисления и получения изображений;
 - создания скриншота viewport;
 - запуска, проверки и остановки network capture;
@@ -113,9 +125,10 @@ Permission `debugger` используется только во время яв
 
 ## Хранение и ограничения
 
-- Capture хранится только в памяти Chrome service worker.
+- Capture хранится только в памяти Chrome service worker и имеет абсолютный TTL.
 - Новый запуск capture заменяет предыдущие данные.
 - По умолчанию сохраняется до 500 exchanges и до 512 KiB на body.
 - Binary response bodies не выгружаются.
 - Chrome DevTools и расширение могут конфликтовать за debugger attachment одной вкладки.
-- Loopback bridge пока не использует pairing token; порты нельзя публиковать наружу.
+- HTTP требует bearer token; WebSocket проверяет extension origin и AUTH-handshake до принятия соединения.
+- Bridge остаётся loopback-процессом, но поднимается автоматически; переход на Native Messaging является возможным будущим этапом, а не обязательным условием эксплуатации.

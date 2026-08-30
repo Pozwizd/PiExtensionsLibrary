@@ -7,12 +7,19 @@ const testButton = document.getElementById('test');
 const testResultEl = document.getElementById('test-result');
 const networkButton = document.getElementById('network-toggle');
 const networkStatusEl = document.getElementById('network-status');
+const pairingTokenInput = document.getElementById('pairing-token');
+const pairingSaveButton = document.getElementById('pairing-save');
+const pairingClearButton = document.getElementById('pairing-clear');
+const pairingStatusEl = document.getElementById('pairing-status');
 
 let enabled = false;
 let activeTabSupported = false;
 let networkCaptureActive = false;
 let networkRequestCount = 0;
+let networkExpiresAt = '';
+let networkDetachReason = '';
 let pollTimer = null;
+let paired = false;
 
 function send(type, payload = {}) {
   return chrome.runtime.sendMessage({ type, ...payload });
@@ -24,12 +31,22 @@ function setBridgeStatus(status) {
     connected: 'Bridge подключён',
     probing: 'Проверка bridge…',
     connecting: 'Bridge подключается…',
+    authenticating: 'Bridge проверяет pairing…',
+    unpaired: 'Bridge требует pairing token',
+    'auth-failed': 'Pairing token отклонён',
+    'update-required': 'Bridge и расширение несовместимы — обновите bridge',
     disconnected: 'Bridge недоступен',
     disabled: 'Bridge выключен'
   };
   bridgeEl.textContent = labels[state] || `Bridge: ${state}`;
   bridgeEl.dataset.state = state;
   bridgeEl.title = status?.lastError || '';
+}
+
+function renderPairing() {
+  pairingStatusEl.textContent = paired ? 'Pairing token сохранён' : 'Pairing не настроен';
+  pairingStatusEl.dataset.enabled = String(paired);
+  pairingClearButton.disabled = !paired;
 }
 
 function renderAccess() {
@@ -42,10 +59,13 @@ function renderAccess() {
     ? 'Остановить запись сетевых запросов'
     : 'Начать запись сетевых запросов';
   networkStatusEl.dataset.active = String(networkCaptureActive);
+  const remainingSeconds = networkExpiresAt
+    ? Math.max(0, Math.ceil((Date.parse(networkExpiresAt) - Date.now()) / 1000))
+    : 0;
   networkStatusEl.textContent = networkCaptureActive
-    ? `Сетевая запись активна: ${networkRequestCount} запросов`
+    ? `Сетевая запись активна: ${networkRequestCount} запросов; автостоп через ${remainingSeconds} с`
     : networkRequestCount > 0
-      ? `Запись остановлена: сохранено ${networkRequestCount} запросов`
+      ? `Запись остановлена: сохранено ${networkRequestCount} запросов${networkDetachReason ? `; причина: ${networkDetachReason}` : ''}`
       : 'Сетевая запись не запущена';
 }
 
@@ -64,8 +84,11 @@ async function refreshNetworkCapture() {
     if (!response?.ok) throw new Error(response?.error || 'Не удалось получить состояние записи');
     networkCaptureActive = !!response.active;
     networkRequestCount = Number(response.requestCount || 0);
+    networkExpiresAt = typeof response.expiresAt === 'string' ? response.expiresAt : '';
+    networkDetachReason = typeof response.detachReason === 'string' ? response.detachReason : '';
   } catch {
     networkCaptureActive = false;
+    networkExpiresAt = '';
   }
   renderAccess();
 }
@@ -91,15 +114,59 @@ async function refreshTab() {
 }
 
 async function init() {
-  const [access] = await Promise.all([send('GET_ENABLED'), refreshBridge(), refreshTab(), refreshNetworkCapture()]);
+  const [access, pairing] = await Promise.all([
+    send('GET_ENABLED'),
+    send('GET_PAIRING_STATUS'),
+    refreshBridge(),
+    refreshTab(),
+    refreshNetworkCapture()
+  ]);
   if (!access?.ok) throw new Error(access?.error || 'Не удалось получить состояние');
+  if (!pairing?.ok) throw new Error(pairing?.error || 'Не удалось получить pairing status');
   enabled = !!access.enabled;
+  paired = !!pairing.paired;
+  renderPairing();
   renderAccess();
   pollTimer = setInterval(() => {
     refreshBridge();
     refreshNetworkCapture();
   }, 1500);
 }
+
+pairingSaveButton.addEventListener('click', async () => {
+  const token = pairingTokenInput.value.trim();
+  pairingSaveButton.disabled = true;
+  pairingStatusEl.textContent = 'Сохранение pairing token…';
+  try {
+    const response = await send('SET_PAIRING_TOKEN', { token });
+    if (!response?.ok) throw new Error(response?.error || 'Не удалось сохранить pairing token');
+    paired = !!response.paired;
+    pairingTokenInput.value = '';
+    renderPairing();
+    await refreshBridge();
+  } catch (error) {
+    pairingStatusEl.textContent = `Ошибка: ${error?.message || String(error)}`;
+  } finally {
+    pairingSaveButton.disabled = false;
+  }
+});
+
+pairingClearButton.addEventListener('click', async () => {
+  pairingClearButton.disabled = true;
+  try {
+    const response = await send('SET_PAIRING_TOKEN', { token: '' });
+    if (!response?.ok) throw new Error(response?.error || 'Не удалось удалить pairing token');
+    paired = false;
+    renderPairing();
+    await refreshBridge();
+  } catch (error) {
+    pairingStatusEl.textContent = `Ошибка: ${error?.message || String(error)}`;
+  }
+});
+
+pairingTokenInput.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') pairingSaveButton.click();
+});
 
 toggle.addEventListener('change', async () => {
   const previous = enabled;
@@ -145,6 +212,8 @@ networkButton.addEventListener('click', async () => {
     if (!result?.ok) throw new Error(result?.error || 'Не удалось изменить состояние сетевой записи');
     networkCaptureActive = !!result.active;
     networkRequestCount = Number(result.requestCount || 0);
+    networkExpiresAt = typeof result.expiresAt === 'string' ? result.expiresAt : '';
+    networkDetachReason = typeof result.detachReason === 'string' ? result.detachReason : '';
   } catch (error) {
     networkStatusEl.textContent = `Ошибка: ${error?.message || String(error)}`;
   } finally {
