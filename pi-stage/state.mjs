@@ -27,7 +27,7 @@ export class StageState {
     if (existing >= 0) this.events[existing] = event;
     else this.events.push(event);
     if (this.events.length > MAX_EVENTS) this.events.splice(0, this.events.length - MAX_EVENTS);
-    for (const fn of this.listeners) fn(event);
+    this.emit(event);
     return event;
   }
 
@@ -38,6 +38,16 @@ export class StageState {
   onEvent(fn) {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
+  }
+
+  replace(events) {
+    this.events = Array.isArray(events) ? events.slice(-MAX_EVENTS) : [];
+    this.emit({ type: "snapshot", payload: this.toJSON() });
+    return this.events;
+  }
+
+  emit(event) {
+    for (const fn of this.listeners) fn(event);
   }
 
   mergeSnapshot(patch) {
