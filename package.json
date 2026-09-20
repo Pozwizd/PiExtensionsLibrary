@@ -5,12 +5,13 @@
   "description": "Local pi products, including the multi-browser active-tab inspector",
   "keywords": ["pi-package"],
   "scripts": {
-    "test": "npm run test:bridge && npm run test:extension",
+    "test": "npm run test:bridge && npm run test:extension && npm run test:stage",
     "test:bridge": "npm test --prefix chrome-network-inspector/bridge",
-    "test:extension": "node --test chrome-network-inspector/extension/test/*.test.mjs"
+    "test:extension": "node --test chrome-network-inspector/extension/test/*.test.mjs",
+    "test:stage": "node --test pi-stage/test/*.test.mjs"
   },
   "pi": {
-    "extensions": ["./chrome-network-inspector/index.ts"]
+    "extensions": ["./chrome-network-inspector/index.ts", "./pi-stage/index.ts"]
   },
   "dependencies": {
     "ws": "^8.18.0"

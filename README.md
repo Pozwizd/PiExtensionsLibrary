@@ -26,6 +26,14 @@ pi session → pi extension → authenticated browser router → browserId-route
 
 Подробное описание: [`chrome-network-inspector/README.md`](chrome-network-inspector/README.md).
 
+### Stage
+
+`pi-stage/` — локальный веб-пульт текущей pi-сессии: траектория tool-вызовов, инспектор контекста и отправка промпта из браузера.
+
+Команда `/web` поднимает loopback-сервер с одноразовым токеном. Это не второй агент.
+
+Подробное описание: [`pi-stage/README.md`](pi-stage/README.md).
+
 ## Connect to a project
 
 Add the package to the target project's `.pi/settings.json`:
@@ -63,6 +71,16 @@ C:\Users\Admin\IdeaProjects\PiExtensionsLibrary\chrome-network-inspector\extensi
 ```
 
 Reload pi, вызовите `get_agent_access_status`, затем один раз вставьте токен из `~/.pi/agent/chrome-network-inspector/bridge-token` в popup каждого нужного браузерного профиля, задайте профилю понятное имя и включите agent access. Команда `/browser` выбирает профиль и вкладку отдельно для текущей pi-сессии.
+
+## Quick start for Stage
+
+После `/reload` в pi выполните:
+
+```text
+/web
+```
+
+Браузер откроет `http://127.0.0.1:31415/?token=...`. Без токена API отвечает 401. Остановка: `/stage-stop`.
 
 ## Add another extension
 

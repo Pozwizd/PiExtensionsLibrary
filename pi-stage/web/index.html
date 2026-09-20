@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Stage</title>
+    <style>
+      :root {
+        --bg: #0b0c0e;
+        --elevated: #141618;
+        --panel: #1a1d22;
+        --fg: #eceef1;
+        --muted: #8b9099;
+        --subtle: #6a6f78;
+        --steel: #c5ccd4;
+        --live: #3d9a7a;
+        --danger: #c45c5c;
+        --border: color-mix(in oklab, var(--fg) 12%, transparent);
+        --sans: "Segoe UI", system-ui, sans-serif;
+        --mono: ui-monospace, Consolas, monospace;
+      }
+      * { box-sizing: border-box; }
+      html, body { height: 100%; margin: 0; background: var(--bg); color: var(--fg); font-family: var(--sans); }
+      body { display: flex; flex-direction: column; }
+      header {
+        display: flex; align-items: center; justify-content: space-between; gap: 12px;
+        min-height: 52px; padding: 0 16px; border-bottom: 1px solid var(--border); background: var(--elevated);
+      }
+      .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; }
+      .bars { display: flex; gap: 3px; height: 14px; align-items: flex-end; }
+      .bars span { width: 4px; background: var(--steel); border-radius: 1px; }
+      .bars span:nth-child(1) { height: 6px; opacity: .4; }
+      .bars span:nth-child(2) { height: 10px; opacity: .7; }
+      .bars span:nth-child(3) { height: 14px; }
+      .cwd { font-family: var(--mono); font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .layout { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 22rem; }
+      @media (max-width: 860px) { .layout { grid-template-columns: 1fr; } .side { display: none; } }
+      .chat, .side { min-height: 0; display: flex; flex-direction: column; }
+      .side { border-left: 1px solid var(--border); background: var(--elevated); }
+      .tabs { display: flex; height: 44px; border-bottom: 1px solid var(--border); padding: 0 8px; gap: 4px; }
+      .tabs button, button.abort {
+        appearance: none; background: none; border: 0; color: var(--muted); padding: 0 12px;
+        font: 500 12px var(--sans); cursor: pointer;
+      }
+      .tabs button.on { color: var(--fg); box-shadow: inset 0 -1px 0 var(--steel); }
+      button.abort { color: var(--danger); }
+      .log, .traj, .ctx { flex: 1; overflow: auto; }
+      .log { padding: 16px; }
+      .item { margin: 0 0 16px; }
+      .k { font-family: var(--mono); font-size: 10px; letter-spacing: .08em; text-transform: uppercase; color: var(--subtle); margin: 0 0 4px; }
+      .item p { margin: 0; font-size: 14px; line-height: 1.5; }
+      .tool, .assistant { border: 1px solid var(--border); background: var(--bg); border-radius: 8px; padding: 10px 12px; }
+      pre { margin: 8px 0 0; font: 11px/1.45 var(--mono); color: var(--muted); white-space: pre-wrap; }
+      .user { background: var(--panel); border-radius: 12px; padding: 10px 12px; margin-left: 24px; }
+      form { display: flex; gap: 8px; padding: 12px; border-top: 1px solid var(--border); }
+      textarea {
+        flex: 1; min-height: 44px; max-height: 120px; resize: vertical; border-radius: 8px;
+        border: 1px solid var(--border); background: var(--bg); color: var(--fg);
+        font: 14px/1.45 var(--sans); padding: 10px 12px;
+      }
+      button.send {
+        width: 44px; height: 44px; border: 0; border-radius: 8px; background: var(--steel); color: var(--bg);
+        font-weight: 600; cursor: pointer;
+      }
+      .traj { list-style: none; margin: 0; padding: 12px 16px; }
+      .traj li { display: grid; grid-template-columns: 12px 1fr; gap: 10px; padding: 0 0 14px; }
+      .dot { width: 8px; height: 8px; margin-top: 6px; border-radius: 99px; background: var(--muted); }
+      .traj li.live .dot { background: var(--live); }
+      .ctx { padding: 16px; font-size: 13px; color: var(--muted); line-height: 1.55; }
+      .meter { height: 6px; margin: 10px 0 16px; overflow: hidden; border-radius: 99px; background: var(--panel); }
+      .meter span { display: block; height: 100%; background: var(--steel); }
+      .empty, .error { color: var(--muted); font-size: 14px; padding: 16px; }
+      .error { color: var(--danger); }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <div class="bars" aria-hidden="true"><span></span><span></span><span></span></div>
+        Stage
+      </div>
+      <div class="cwd" id="cwd">waiting for Pi</div>
+      <button class="abort" id="abort" type="button">Abort</button>
+    </header>
+    <div class="layout">
+      <section class="chat">
+        <div class="log" id="chat"><p class="empty">Send a prompt from Pi or below. Trajectory fills as tools run.</p></div>
+        <form id="form">
+          <textarea id="input" placeholder="Message Pi…" rows="2"></textarea>
+          <button class="send" type="submit">↑</button>
+        </form>
+      </section>
+      <aside class="side">
+        <div class="tabs">
+          <button type="button" class="on" data-tab="traj">Trajectory</button>
+          <button type="button" data-tab="ctx">Context</button>
+        </div>
+        <ol class="traj" id="traj"></ol>
+        <div class="ctx" id="ctx" hidden></div>
+      </aside>
+    </div>
+    <script>
+      const token = new URLSearchParams(location.search).get("token") || "";
+      const ru = (navigator.language || "").toLowerCase().startsWith("ru");
+      const chat = document.getElementById("chat");
+      const traj = document.getElementById("traj");
+      const ctxEl = document.getElementById("ctx");
+      const cwdEl = document.getElementById("cwd");
+      const form = document.getElementById("form");
+      const input = document.getElementById("input");
+      let events = [];
+      let snapshot = {};
+
+      function authUrl(path) {
+        const url = new URL(path, location.origin);
+        if (token) url.searchParams.set("token", token);
+        return url.toString();
+      }
+
+      document.querySelectorAll("[data-tab]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          document.querySelectorAll("[data-tab]").forEach((b) => b.classList.toggle("on", b === btn));
+          const tab = btn.getAttribute("data-tab");
+          traj.hidden = tab !== "traj";
+          ctxEl.hidden = tab !== "ctx";
+        });
+      });
+
+      function applySnapshot(data) {
+        if (!data) return;
+        snapshot = data;
+        if (Array.isArray(data.events)) events = data.events;
+        cwdEl.textContent = [data.sessionName, data.cwd, data.model].filter(Boolean).join(" · ") || "Stage";
+        render();
+      }
+
+      function push(ev) {
+        if (ev.type === "snapshot") {
+          applySnapshot(ev.payload);
+          return;
+        }
+        events.push(ev);
+        render();
+      }
+
+      function render() {
+        if (!events.length) {
+          chat.innerHTML = `<p class="empty">${ru ? "Отправьте промпт из Pi или ниже." : "Send a prompt from Pi or below."}</p>`;
+          return;
+        }
+        chat.innerHTML = events.map(chatItem).join("");
+        chat.lastElementChild?.scrollIntoView({ block: "end" });
+        traj.innerHTML = events.map((e, i) => {
+          const live = i === events.length - 1 ? " live" : "";
+          return `<li class="${live}"><span class="dot"></span><div><p class="k">${esc(e.type)}</p><p>${esc(e.title || "")}</p>${e.detail ? `<pre>${esc(String(e.detail).slice(0, 400))}</pre>` : ""}</div></li>`;
+        }).join("");
+        const tokens = snapshot.usage?.tokens;
+        const windowSize = snapshot.usage?.contextWindow;
+        const pct = tokens && windowSize ? Math.min(100, Math.round((tokens / windowSize) * 100)) : 0;
+        ctxEl.innerHTML = `<p><strong>${esc(snapshot.model || "model")}</strong></p>
+          <p>${esc(snapshot.cwd || "")}</p>
+          <p>${ru ? "system" : "system chars"}: ${snapshot.promptChars ?? "—"}</p>
+          <p>${tokens ?? "—"} / ${windowSize ?? "—"} tokens</p>
+          <div class="meter"><span style="width:${pct}%"></span></div>
+          <pre>${esc(JSON.stringify(snapshot.usage || {}, null, 2))}</pre>`;
+      }
+
+      function chatItem(e) {
+        if (e.type === "user") return `<article class="item user"><p class="k">${ru ? "Вы" : "You"}</p><p>${esc(e.detail || e.title || "")}</p></article>`;
+        if (e.type === "assistant") return `<article class="item assistant"><p class="k">${ru ? "Ассистент" : "Assistant"}</p><p>${esc(e.detail || "")}</p></article>`;
+        if (e.type === "tool_call" || e.type === "tool_result") return `<article class="item tool"><p class="k">${esc(e.title || "tool")}</p><pre>${esc(e.detail || "")}</pre></article>`;
+        if (e.detail || e.title) return `<article class="item"><p class="k">${esc(e.title || e.type)}</p><p>${esc(e.detail || "")}</p></article>`;
+        return "";
+      }
+
+      function esc(s) {
+        return String(s).replace(/[&<>"']/g, (c) => ({
+          "&": "&amp;",
+          "<": "&lt;",
+          ">": "&gt;",
+          '"': "&quot;",
+          "'": "&#39;"
+        }[c]));
+      }
+
+      form.addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        const text = input.value.trim();
+        if (!text) return;
+        input.value = "";
+        await fetch(authUrl("/prompt"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text }),
+        });
+      });
+
+      input.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" && !ev.shiftKey) {
+          ev.preventDefault();
+          form.requestSubmit();
+        }
+      });
+
+      document.getElementById("abort").addEventListener("click", () => {
+        fetch(authUrl("/abort"), { method: "POST" });
+      });
+
+      if (!token) {
+        chat.innerHTML = `<p class="error">${ru ? "Откройте Stage командой /web — нужен токен доступа." : "Open Stage with /web — an access token is required."}</p>`;
+      } else {
+        const src = new EventSource(authUrl("/events"));
+        src.onmessage = (m) => {
+          try { push(JSON.parse(m.data)); } catch {}
+        };
+        fetch(authUrl("/state")).then((r) => r.json()).then(applySnapshot).catch(() => {});
+      }
+    </script>
+  </body>
+</html>
