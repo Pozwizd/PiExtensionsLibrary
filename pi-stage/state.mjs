@@ -1,5 +1,6 @@
 export const MAX_EVENTS = 500;
 export const MAX_DETAIL_CHARS = 2_000;
+export const MAX_MESSAGE_CHARS = 48 * 1024;
 
 export function clip(value, max = MAX_DETAIL_CHARS) {
   const text = typeof value === "string" ? value : value == null ? "" : JSON.stringify(value);
@@ -12,18 +13,26 @@ export class StageState {
   snapshot = {};
   listeners = new Set();
 
-  push(partial) {
+  upsert(partial) {
     const event = {
       id: partial.id ?? `${Date.now()}-${this.events.length}`,
       ts: partial.ts ?? Date.now(),
       type: String(partial.type || "event"),
       title: partial.title ? clip(partial.title, 200) : undefined,
-      detail: partial.detail ? clip(partial.detail) : undefined,
+      detail: partial.detail ? clip(partial.detail, partial.maxDetailChars ?? MAX_DETAIL_CHARS) : undefined,
+      thinking: partial.thinking ? clip(partial.thinking, MAX_DETAIL_CHARS) : undefined,
+      streaming: partial.streaming === true,
     };
-    this.events.push(event);
+    const existing = this.events.findIndex((item) => item.id === event.id);
+    if (existing >= 0) this.events[existing] = event;
+    else this.events.push(event);
     if (this.events.length > MAX_EVENTS) this.events.splice(0, this.events.length - MAX_EVENTS);
     for (const fn of this.listeners) fn(event);
     return event;
+  }
+
+  push(partial) {
+    return this.upsert({ ...partial, id: partial.id ?? `${Date.now()}-${this.events.length}-${Math.random().toString(16).slice(2)}` });
   }
 
   onEvent(fn) {

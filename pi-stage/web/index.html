@@ -48,7 +48,7 @@
       .log { padding: 16px; }
       .item { margin: 0 0 16px; }
       .k { font-family: var(--mono); font-size: 10px; letter-spacing: .08em; text-transform: uppercase; color: var(--subtle); margin: 0 0 4px; }
-      .item p { margin: 0; font-size: 14px; line-height: 1.5; }
+      .item p { margin: 0; font-size: 14px; line-height: 1.5; white-space: pre-wrap; }
       .tool, .assistant { border: 1px solid var(--border); background: var(--bg); border-radius: 8px; padding: 10px 12px; }
       pre { margin: 8px 0 0; font: 11px/1.45 var(--mono); color: var(--muted); white-space: pre-wrap; }
       .user { background: var(--panel); border-radius: 12px; padding: 10px 12px; margin-left: 24px; }
@@ -139,7 +139,9 @@
           applySnapshot(ev.payload);
           return;
         }
-        events.push(ev);
+        const index = events.findIndex((item) => item.id === ev.id);
+        if (index >= 0) events[index] = ev;
+        else events.push(ev);
         render();
       }
 
@@ -148,7 +150,8 @@
           chat.innerHTML = `<p class="empty">${ru ? "Отправьте промпт из Pi или ниже." : "Send a prompt from Pi or below."}</p>`;
           return;
         }
-        chat.innerHTML = events.map(chatItem).join("");
+        const chatEvents = events.filter((e) => ["user", "assistant", "tool_call", "tool_result"].includes(e.type));
+        chat.innerHTML = chatEvents.map(chatItem).join("") || `<p class="empty">${ru ? "Отправьте промпт из Pi или ниже." : "Send a prompt from Pi or below."}</p>`;
         chat.lastElementChild?.scrollIntoView({ block: "end" });
         traj.innerHTML = events.map((e, i) => {
           const live = i === events.length - 1 ? " live" : "";
@@ -167,9 +170,12 @@
 
       function chatItem(e) {
         if (e.type === "user") return `<article class="item user"><p class="k">${ru ? "Вы" : "You"}</p><p>${esc(e.detail || e.title || "")}</p></article>`;
-        if (e.type === "assistant") return `<article class="item assistant"><p class="k">${ru ? "Ассистент" : "Assistant"}</p><p>${esc(e.detail || "")}</p></article>`;
+        if (e.type === "assistant") {
+          const thinking = e.thinking ? `<pre>${esc(e.thinking)}</pre>` : "";
+          const suffix = e.streaming ? ` · ${ru ? "печатает" : "streaming"}` : "";
+          return `<article class="item assistant"><p class="k">${ru ? "Ассистент" : "Assistant"}${suffix}</p>${thinking}<p>${esc(e.detail || "")}</p></article>`;
+        }
         if (e.type === "tool_call" || e.type === "tool_result") return `<article class="item tool"><p class="k">${esc(e.title || "tool")}</p><pre>${esc(e.detail || "")}</pre></article>`;
-        if (e.detail || e.title) return `<article class="item"><p class="k">${esc(e.title || e.type)}</p><p>${esc(e.detail || "")}</p></article>`;
         return "";
       }
 

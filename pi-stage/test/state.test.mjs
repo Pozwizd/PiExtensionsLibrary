@@ -8,6 +8,15 @@ test("clip truncates long event details", () => {
   assert.match(clip({ secret: "value" }), /secret/);
 });
 
+test("upsert replaces a streaming assistant event by id", () => {
+  const state = new StageState();
+  state.upsert({ id: "assistant:1", type: "assistant", detail: "Hel", streaming: true, maxDetailChars: 1000 });
+  state.upsert({ id: "assistant:1", type: "assistant", detail: "Hello from Stage", streaming: false, maxDetailChars: 1000 });
+  assert.equal(state.events.length, 1);
+  assert.equal(state.events[0].detail, "Hello from Stage");
+  assert.equal(state.events[0].streaming, false);
+});
+
 test("stage state keeps a bounded event window", () => {
   const state = new StageState();
   for (let i = 0; i < MAX_EVENTS + 25; i++) state.push({ type: "turn_start", title: String(i) });

@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createAccessToken, readPort, startStageServer } from "./server.mjs";
-import { clip, stageState } from "./state.mjs";
+import { clip, MAX_MESSAGE_CHARS, stageState } from "./state.mjs";
 
 type StageServerHandle = {
   port: number;
@@ -58,21 +58,46 @@ function captureSnapshot(pi: ExtensionAPI, ctx: ExtensionContext) {
   });
 }
 
-function messageText(message: unknown) {
-  if (!message || typeof message !== "object") return "";
+function contentBlocks(message: unknown) {
+  if (!message || typeof message !== "object") return [] as Array<{ type?: string; text?: string; thinking?: string }>;
   const content = (message as { content?: unknown }).content;
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content
+  if (typeof content === "string") return [{ type: "text", text: content }];
+  return Array.isArray(content) ? content : [];
+}
+
+function messageText(message: unknown, type = "text") {
+  return contentBlocks(message)
     .map((block) => {
       if (!block || typeof block !== "object") return "";
-      const item = block as { type?: string; text?: string; thinking?: string };
-      if (item.type === "text") return item.text ?? "";
-      if (item.type === "thinking") return item.thinking ?? "";
-      return "";
+      if (type === "thinking") return block.type === "thinking" ? block.thinking ?? "" : "";
+      return block.type === "text" ? block.text ?? "" : "";
     })
     .filter(Boolean)
-    .join("\n");
+    .join("\n")
+    .trim();
+}
+
+function messageId(message: unknown, fallback: string) {
+  if (!message || typeof message !== "object") return fallback;
+  const record = message as { id?: unknown; timestamp?: unknown };
+  if (typeof record.id === "string" && record.id) return record.id;
+  if (typeof record.timestamp === "number") return `${fallback}:${record.timestamp}`;
+  return fallback;
+}
+
+function publishAssistant(message: unknown, streaming: boolean) {
+  const text = messageText(message, "text");
+  const thinking = messageText(message, "thinking");
+  if (!text && !thinking) return;
+  stageState.upsert({
+    id: `assistant:${messageId(message, "stream")}`,
+    type: "assistant",
+    title: "Assistant",
+    detail: text,
+    thinking,
+    streaming,
+    maxDetailChars: MAX_MESSAGE_CHARS,
+  });
 }
 
 async function ensureServer(pi: ExtensionAPI) {
@@ -169,13 +194,22 @@ export default function (pi: ExtensionAPI) {
     });
   });
 
+  pi.on("message_update", async (event) => {
+    const message = event.message as { role?: string };
+    if (message.role === "assistant") publishAssistant(event.message, true);
+  });
+
   pi.on("message_end", async (event) => {
     const message = event.message as { role?: string };
-    const text = messageText(event.message);
-    if (!text) return;
-    if (message.role === "assistant") {
-      stageState.push({ type: "assistant", title: "Assistant", detail: text });
+    if (message.role === "user") {
+      const text = messageText(event.message, "text");
+      if (!text) return;
+      const last = stageState.events.at(-1);
+      if (last?.type === "user" && last.detail === clip(text, MAX_MESSAGE_CHARS)) return;
+      stageState.push({ type: "user", title: "You", detail: text, maxDetailChars: MAX_MESSAGE_CHARS });
+      return;
     }
+    if (message.role === "assistant") publishAssistant(event.message, false);
   });
 
   pi.on("turn_end", async () => {
