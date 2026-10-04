@@ -1,4 +1,5 @@
 node_modules/
 .idea/
 *.log
-av2lHdk0RPCpVLkP-grok-workspace/
+# Generated local caches (never package these)
+.angular/

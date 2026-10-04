@@ -28,9 +28,9 @@ pi session → pi extension → authenticated browser router → browserId-route
 
 ### Stage
 
-`pi-stage/` — локальный веб-пульт текущей pi-сессии: траектория tool-вызовов, инспектор контекста и отправка промпта из браузера.
+`pi-stage/` — самостоятельный локальный веб-интерфейс Pi на Angular: чат, траектория инструментов, контекст, дерево и веб-диалоги расширений.
 
-Команда `/web` поднимает loopback-сервер с одноразовым токеном. Это не второй агент.
+Запуск `npm run stage` поднимает отдельный хост с Pi SDK. Он владеет собственной сессией и не управляет уже открытой консолью.
 
 Подробное описание: [`pi-stage/README.md`](pi-stage/README.md).
 
@@ -74,13 +74,13 @@ Reload pi, вызовите `get_agent_access_status`, затем один ра�
 
 ## Quick start for Stage
 
-После `/reload` в pi выполните:
+Из корня репозитория выполните:
 
-```text
-/web
+```sh
+npm run stage
 ```
 
-Браузер откроет `http://127.0.0.1:31415/?token=...`. Без токена API отвечает 401. Остановка: `/stage-stop`.
+Хост открывает браузер и выводит URL с токеном. API без токена отвечает 401. Сессии изолированы в `~/.pi/agent/stage/sessions/`; остановка — `Ctrl+C` в терминале запуска. При изменении Angular-фронтенда: `npm ci --prefix pi-stage/frontend`, затем `npm run build --prefix pi-stage/frontend`.
 
 ## Add another extension
 

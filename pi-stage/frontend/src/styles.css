@@ -1,0 +1,44 @@
+@font-face {
+  font-family: Hack;
+  src: url("../node_modules/hack-font/build/web/fonts/hack-regular.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: Hack;
+  src: url("../node_modules/hack-font/build/web/fonts/hack-bold.woff2") format("woff2");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: Hack;
+  src: url("../node_modules/hack-font/build/web/fonts/hack-italic.woff2") format("woff2");
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+
+:root {
+  --bg: #101114;
+  --elev: #17191e;
+  --paper: #f4efe6;
+  --ink: #1c1915;
+  --muted: #8d867c;
+  --line: rgba(244, 239, 230, 0.1);
+  --accent: #d9783a;
+  --live: #7dba6a;
+  --system: #c9b89a;
+  --tools: #d9783a;
+  --messages: #7f9e8a;
+  --danger: #c45c4a;
+  --serif: Hack, Consolas, monospace;
+  --sans: Hack, Consolas, monospace;
+  --mono: Hack, Consolas, monospace;
+}
+
+* { box-sizing: border-box; scrollbar-width: none; }
+*::-webkit-scrollbar { width: 0; height: 0; display: none; }
+html, body, app-root { height: 100%; margin: 0; overflow: hidden; background: var(--bg); color: var(--paper); }
+body { font-family: Hack, Consolas, monospace; font-size: 14px; line-height: 1.45; }

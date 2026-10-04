@@ -8,7 +8,8 @@
     "test": "npm run test:bridge && npm run test:extension && npm run test:stage",
     "test:bridge": "npm test --prefix chrome-network-inspector/bridge",
     "test:extension": "node --test chrome-network-inspector/extension/test/*.test.mjs",
-    "test:stage": "node --test pi-stage/test/*.test.mjs"
+    "test:stage": "node --test pi-stage/test/*.test.mjs",
+    "stage": "node pi-stage/host.mjs"
   },
   "pi": {
     "extensions": ["./chrome-network-inspector/index.ts", "./pi-stage/index.ts"]
