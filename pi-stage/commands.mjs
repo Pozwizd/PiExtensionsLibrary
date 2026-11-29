@@ -2,11 +2,14 @@ export const HOST_COMMANDS = [
   { name: 'tree', description: 'Browse and navigate session branches' },
   { name: 'model', description: 'Select model or /model provider/id' },
   { name: 'thinking', description: 'Select reasoning level or /thinking high' },
-  { name: 'resume', description: 'Resume a Stage-owned session' },
+  { name: 'resume', description: 'Resume a shared Pi session for this project' },
   { name: 'name', description: 'Rename session: /name title' },
   { name: 'new', description: 'Create a new Stage session' },
   { name: 'clone', description: 'Copy the current branch into a new session' },
   { name: 'compact', description: 'Compact context; optional instructions' },
+  { name: 'settings', description: 'Open Pi settings' },
+  { name: 'login', description: 'Provider login, including OAuth subscriptions' },
+  { name: 'logout', description: 'Remove a stored Pi provider login' },
 ].map((command) => ({ ...command, source: 'stage' }));
 
 export function availableCommands(session) {
@@ -33,8 +36,15 @@ export function parseHostCommand(text, commands) {
   const command = commands.find((item) => item.name === name);
   if (!command) throw new Error(`UNSUPPORTED_COMMAND: /${name || ''}`);
   if (command.source !== 'stage') return null;
-  if (['tree', 'resume', 'new', 'clone'].includes(name) && args) throw new Error(`COMMAND_TAKES_NO_ARGUMENTS: /${name}`);
+  if (['tree', 'resume', 'new', 'clone', 'settings'].includes(name) && args) throw new Error(`COMMAND_TAKES_NO_ARGUMENTS: /${name}`);
   if (name === 'tree') return { tree: true };
+  if (name === 'settings') return { picker: 'settings' };
+  if (['login', 'logout'].includes(name)) {
+    if (!args) return { picker: 'accounts' };
+    const [providerId, method, extra] = args.split(/\s+/);
+    if (extra || (name === 'logout' && method) || (method && !['oauth', 'api_key'].includes(method))) throw new Error('INVALID_AUTH_COMMAND');
+    return { action: name, providerId, ...(name === 'login' ? { method: method || 'oauth' } : {}) };
+  }
   if (['model', 'thinking', 'resume', 'name'].includes(name) && !args) return { picker: name };
   if (name === 'model') {
     const slash = args.indexOf('/');

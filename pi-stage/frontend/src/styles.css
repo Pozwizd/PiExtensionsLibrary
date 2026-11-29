@@ -42,3 +42,11 @@
 *::-webkit-scrollbar { width: 0; height: 0; display: none; }
 html, body, app-root { height: 100%; margin: 0; overflow: hidden; background: var(--bg); color: var(--paper); }
 body { font-family: Hack, Consolas, monospace; font-size: 14px; line-height: 1.45; }
+/* Directive-created thumbs aren't covered by Angular component-scoped styles. */
+.rail {
+  position: absolute; top: 4px; right: 4px; z-index: 2;
+  width: 4px; border-radius: 99px; background: var(--accent);
+  opacity: 0.28; pointer-events: none;
+  transition: opacity 160ms ease, width 160ms ease;
+}
+[appScrollRail]:hover > .rail, .rail.on { opacity: 0.9; width: 6px; }

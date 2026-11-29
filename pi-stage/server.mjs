@@ -98,7 +98,7 @@ export function resolvePublicPath(pathname) {
 }
 
 function sessionIdFromPath(pathname) {
-  const match = String(pathname || "").match(/^\/sessions\/([^/]+)(?:\/(snapshot|inbox|prompt|abort|bye|tree|console|control|ui-response))?$/);
+  const match = String(pathname || "").match(/^\/sessions\/([^/]+)(?:\/(snapshot|inbox|prompt|abort|bye|tree|console|control|ui-response|management|library))?$/);
   if (!match) return null;
   return { id: decodeURIComponent(match[1]), action: match[2] || "" };
 }
@@ -119,7 +119,7 @@ export function startStageServer(options) {
   };
   const unsubscribeHub = hub.on(broadcast);
   const seenFiles = new Map();
-  const catalogTimer = setInterval(() => {
+  const catalogTimer = options.mode === "sdk" ? null : setInterval(() => {
     try {
       for (const found of discoverRecentSessions()) {
         const existing = hub.get(found.id);
@@ -141,7 +141,7 @@ export function startStageServer(options) {
       /* discovery must not take down the cockpit */
     }
   }, 2000);
-  catalogTimer.unref?.();
+  catalogTimer?.unref?.();
   const unsubscribe = stageState.onEvent((event) => {
     broadcast(event);
   });
@@ -159,7 +159,9 @@ export function startStageServer(options) {
       return;
     }
     const staticExt = extname(pathname).toLowerCase();
-    const staticAsset = (req.method === "GET" || req.method === "HEAD") && (
+    // Session ids may themselves end in .js/.html; API paths are never public assets.
+    const apiPath = pathname === '/sessions' || pathname.startsWith('/sessions/') || ['/events', '/state', '/prompt', '/abort', '/health'].includes(pathname);
+    const staticAsset = !apiPath && (req.method === "GET" || req.method === "HEAD") && (
       pathname === "/" ||
       [".js", ".css", ".map", ".woff", ".woff2", ".ico", ".svg", ".html"].includes(staticExt)
     );
@@ -267,6 +269,16 @@ export function startStageServer(options) {
       json(res, 200, await options.agents.answer(sessionRoute.id, await readJson(req)));
       return;
     }
+    if (sessionRoute?.action === 'library' && req.method === 'GET') {
+      if (!options.agents?.owns(sessionRoute.id) || !options.agents.library) { json(res, 409, { ok: false, error: 'HOST_REQUIRED' }); return; }
+      json(res, 200, await options.agents.library(sessionRoute.id));
+      return;
+    }
+    if (sessionRoute?.action === 'management' && req.method === 'GET') {
+      if (!options.agents?.owns(sessionRoute.id)) { json(res, 409, { ok: false, error: 'HOST_REQUIRED' }); return; }
+      json(res, 200, await options.agents.preferences(sessionRoute.id));
+      return;
+    }
     if (sessionRoute?.action === "console" && req.method === "GET") {
       json(res, 200, await options.agents.console(sessionRoute.id));
       return;
@@ -292,6 +304,10 @@ export function startStageServer(options) {
       return;
     }
 
+    if (pathname.startsWith('/sessions/')) {
+      json(res, 404, { ok: false, error: 'UNKNOWN_SESSION_ROUTE' });
+      return;
+    }
     if (pathname === "/events") {
       res.writeHead(200, {
         "content-type": "text/event-stream; charset=utf-8",
@@ -369,7 +385,7 @@ export function startStageServer(options) {
 
   return new Promise((resolveListen, reject) => {
     server.once("error", (error) => {
-      clearInterval(catalogTimer);
+      if (catalogTimer) clearInterval(catalogTimer);
       unsubscribe();
       unsubscribeHub();
       server.close();
@@ -382,7 +398,7 @@ export function startStageServer(options) {
         hub,
         url: `http://127.0.0.1:${port}/t/${token}/`,
         close: async () => {
-          clearInterval(catalogTimer);
+          if (catalogTimer) clearInterval(catalogTimer);
           await options.agents?.stop?.();
           unsubscribe();
           unsubscribeHub();

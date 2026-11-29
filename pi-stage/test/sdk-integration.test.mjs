@@ -32,7 +32,10 @@ test('installed SDK: startup, dialogs, commands, session replacement and shutdow
     result.session.sessionManager.appendMessage({ role: 'user', content: 'SDK fixture: no inference', timestamp: Date.now() });
     return result;
   }};
-  const agent = createSdkAgent({ sdk, sessionDir: root, servicesOptions: { resourceLoaderOptions: {
+  // A console session written by the ordinary SessionManager, not by Stage.
+  const consoleManager = installed.SessionManager.create(root, root);
+  consoleManager.appendMessage({ role: 'user', content: 'Console fixture history', timestamp: Date.now() });
+  const agent = createSdkAgent({ sdk, cwd: root, sessionDir: root, servicesOptions: { resourceLoaderOptions: {
     noExtensions: true, noSkills: true, noPromptTemplates: true, extensionFactories: [fixture],
   }}});
   async function waitDialog(sessionId) {
@@ -56,9 +59,10 @@ test('installed SDK: startup, dialogs, commands, session replacement and shutdow
     const initial = await starting;
     await startFailure;
     assert.equal(initial.ready, true);
+    assert.equal(initial.cwd, root, 'SDK uses the caller project, not the Stage package directory');
     assert.equal(binds, 1);
     assert.ok(initial.commands.some((item) => item.name === 'stage-test-ask'));
-    await assert.rejects(agent.prompt(initial.id, '/settings'), /UNSUPPORTED_COMMAND/);
+    await assert.rejects(agent.prompt(initial.id, '/totally-unsupported'), /UNSUPPORTED_COMMAND/);
     const prompt = agent.prompt(initial.id, '/stage-test-ask');
     // Observe the prompt immediately so a startup error cannot become unhandled.
     let failure;
@@ -95,6 +99,39 @@ test('installed SDK: startup, dialogs, commands, session replacement and shutdow
     assert.ok(Array.isArray((await agent.tree(next.id)).nodes));
     const panel = await agent.console(next.id);
     assert.ok(panel.sessions.some((item) => item.id === initial.id), 'Stage resume catalog includes the previous session');
-    assert.ok(panel.sessions.every((item) => item.path.startsWith(root)), 'resume never lists console files');
+    assert.ok(panel.sessions.every((item) => item.path.startsWith(root)), 'resume stays in the shared project store');
+    assert.ok(panel.sessions.some((item) => item.id === consoleManager.getSessionId()), 'console-written history is visible');
+    assert.deepEqual(await agent.prompt(next.id, '/resume'), { picker: 'resume' });
+    const saved = panel.sessions.find((item) => item.id === initial.id);
+    const resuming = agent.control(next.id, { action: 'switch', path: saved.path });
+    const resumeFailure = resuming.catch(() => {});
+    const consent = await waitDialog(next.id);
+    assert.equal(consent.method, 'confirm');
+    await agent.answer(next.id, { id: consent.id, confirmed: true });
+    const resumeDialog = await waitDialog(initial.id);
+    await agent.answer(initial.id, { id: resumeDialog.id, value: 'resumed' });
+    const resumed = await resuming;
+    await resumeFailure;
+    assert.equal(resumed.id, initial.id);
+    assert.equal(hub.get(initial.id).name, 'Stage integration fixture');
+    assert.equal(hub.get(next.id).connected, false);
+    assert.equal(binds, 3);
+    assert.deepEqual(startupAnswers, ['initial', 'replacement', 'resumed']);
+    const denied = agent.control(initial.id, { action: 'switch', path: consoleManager.getSessionFile() });
+    const deniedFailure = denied.catch(() => {});
+    const denyDialog = await waitDialog(initial.id);
+    await agent.answer(initial.id, { id: denyDialog.id, cancelled: true });
+    assert.equal((await denied).cancelled, true);
+    await deniedFailure;
+    assert.equal(agent.owns(initial.id), true, 'cancel keeps the old session');
+    const consoleResume = agent.control(initial.id, { action: 'switch', path: consoleManager.getSessionFile() });
+    const consoleFailure = consoleResume.catch(() => {});
+    const consoleConsent = await waitDialog(initial.id);
+    await agent.answer(initial.id, { id: consoleConsent.id, confirmed: true });
+    const consoleStartup = await waitDialog(consoleManager.getSessionId());
+    await agent.answer(consoleStartup.sessionId, { id: consoleStartup.id, value: 'console resumed' });
+    assert.equal((await consoleResume).id, consoleManager.getSessionId());
+    await consoleFailure;
+    assert.ok(hub.get(consoleManager.getSessionId()).events.some((entry) => entry.detail === 'Console fixture history'));
   } finally { await agent.stop(); rmSync(root, { recursive: true, force: true }); }
 });

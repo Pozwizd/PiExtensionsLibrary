@@ -4,11 +4,16 @@
   "private": true,
   "description": "Local pi products, including the multi-browser active-tab inspector",
   "keywords": ["pi-package"],
+  "bin": {
+    "pi-stage": "./pi-stage/cli.mjs"
+  },
   "scripts": {
-    "test": "npm run test:bridge && npm run test:extension && npm run test:stage",
+    "test": "npm run test:bridge && npm run test:extension && npm run test:adapter && npm run test:stage",
     "test:bridge": "npm test --prefix chrome-network-inspector/bridge",
     "test:extension": "node --test chrome-network-inspector/extension/test/*.test.mjs",
+    "test:adapter": "node --test chrome-network-inspector/test/*.test.mjs",
     "test:stage": "node --test pi-stage/test/*.test.mjs",
+    "typecheck": "npm exec --prefix pi-stage/frontend -- tsc -p tsconfig.json --noEmit && npm exec --prefix pi-stage/frontend -- tsc -p pi-stage/frontend/tsconfig.app.json --noEmit",
     "stage": "node pi-stage/host.mjs"
   },
   "pi": {

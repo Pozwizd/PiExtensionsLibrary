@@ -34,3 +34,17 @@ test('snapshot store expires entries and remains globally bounded', () => {
   assert.equal(store.get('four', 14), undefined);
   assert.equal(store.size, 0);
 });
+
+test('snapshot store deletes all snapshots belonging to a removed or navigated tab', () => {
+  const store = new SnapshotStore({ ttlMs: 10_000, maxTotal: 8, maxPerClient: 4 });
+  store.set({ snapshotId: 's1', tabId: 10, text: 'a' }, 'client-a', 0);
+  store.set({ snapshotId: 's2', tabId: 10, text: 'b' }, 'client-b', 1);
+  store.set({ snapshotId: 's3', tabId: 20, text: 'c' }, 'client-a', 2);
+
+  const removed = store.deleteByTabId(10);
+  assert.equal(removed, 2);
+  assert.equal(store.get('s1', 5), undefined);
+  assert.equal(store.get('s2', 5), undefined);
+  assert.equal(store.get('s3', 5)?.tabId, 20);
+  assert.equal(store.size, 1);
+});

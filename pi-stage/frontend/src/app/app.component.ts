@@ -1,23 +1,39 @@
-import { AfterViewChecked, Component, ElementRef, OnInit, QueryList, ViewChild, ViewChildren } from '@angular/core';
+import { JsonPipe } from '@angular/common';
+import { AfterViewChecked, Component, ElementRef, OnDestroy, OnInit, QueryList, ViewChild, ViewChildren } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { ScrollRailDirective } from './scroll-rail';
 import { ExtensionUiComponent } from './extension-ui.component';
-import { StageEvent, StageService } from './stage.service';
+import { PreferencesComponent } from './preferences.component';
+import { RunMessage, buildRun, formatDuration, sessionStamp } from './run-model';
+import { StageEvent, StageLibraryItem, StageService } from './stage.service';
+import { TimelineComponent } from './timeline.component';
 
 @Component({
   selector: 'app-root',
-  imports: [FormsModule, ScrollRailDirective, ExtensionUiComponent],
+  imports: [FormsModule, JsonPipe, ScrollRailDirective, ExtensionUiComponent, PreferencesComponent, TimelineComponent],
   templateUrl: './app.component.html',
   styleUrl: './app.component.css',
 })
-export class AppComponent implements OnInit, AfterViewChecked {
+export class AppComponent implements OnInit, AfterViewChecked, OnDestroy {
   private readonly drafts = new Map<string, string>();
   get draft() { return this.drafts.get(this.stage.selectedId()) || ''; }
   set draft(value: string) { this.drafts.set(this.stage.selectedId(), value); }
   sending = false;
   nameDraft = '';
   menuIndex = 0;
+  resumeIndex = 0;
   menuClosed = false;
+  query = '';
+  leftOpen = true;
+  rightOpen = true;
+  leftWidth = 248;
+  rightWidth = 340;
+  wide = false;
+  pluginsOpen = false;
+  selectedEventId = '';
+  inspectorTab: 'summary' | 'preview' | 'raw' = 'summary';
+  private media?: MediaQueryList;
+  private readonly onMedia = () => { this.wide = this.media?.matches === true; };
   readonly openSteps = new Set<string>();
   away = false;
   private stickToBottom = true;
@@ -25,6 +41,7 @@ export class AppComponent implements OnInit, AfterViewChecked {
   @ViewChild('log') private log?: ElementRef<HTMLElement>;
   @ViewChild('box') private box?: ElementRef<HTMLTextAreaElement>;
   @ViewChildren('option') private options?: QueryList<ElementRef<HTMLButtonElement>>;
+  @ViewChildren('resumeOption') private resumeOptions?: QueryList<ElementRef<HTMLButtonElement>>;
 
   constructor(readonly stage: StageService) {}
 
@@ -54,7 +71,94 @@ export class AppComponent implements OnInit, AfterViewChecked {
 
   ngOnInit() {
     this.stage.start();
+    this.media = window.matchMedia('(min-width: 901px)');
+    this.onMedia();
+    this.media.addEventListener('change', this.onMedia);
   }
+
+  ngOnDestroy() { this.media?.removeEventListener('change', this.onMedia); }
+
+  grid() {
+    const nav = this.leftOpen ? `${this.leftWidth}px` : '0px';
+    const inspect = this.rightOpen ? `${this.rightWidth}px` : '0px';
+    return `${nav} 6px minmax(0,1fr) 6px ${inspect}`;
+  }
+
+  run() {
+    const detail = this.stage.detail();
+    return buildRun(detail?.events, {
+      cwd: detail?.cwd, tools: detail?.tools,
+      systemTokens: detail?.context?.breakdown?.systemTokens,
+      toolsTokens: detail?.context?.breakdown?.toolsTokens,
+    });
+  }
+
+  selectedMessage(): RunMessage | null {
+    return this.run().messages.find((item) => item.id === this.selectedEventId) || null;
+  }
+
+  selectEvent(id: string) {
+    this.selectedEventId = id;
+    this.rightOpen = true;
+    if (!this.wide) this.stage.pane.set('side');
+  }
+
+  durationLabel() { return formatDuration(this.run().durationMs); }
+
+  savedRows(): Array<StageLibraryItem & { live: boolean; stamp: number | null }> {
+    const live = new Set(this.stage.sessions().map((item) => item.id));
+    const rows = [
+      ...this.stage.sessions().map((item) => ({ id: item.id, name: item.name, cwd: item.cwd, path: '', live: true, stamp: null as number | null })),
+      ...this.stage.library().filter((item) => !live.has(item.id)).map((item) => ({ ...item, live: false, stamp: sessionStamp(item.path) })),
+    ];
+    const query = this.query.trim().toLowerCase();
+    return rows.filter((item) => !query || `${item.name || ''} ${item.cwd || ''} ${item.id}`.toLowerCase().includes(query));
+  }
+
+  openSaved(item: StageLibraryItem & { live: boolean }) {
+    if (item.live) void this.stage.select(item.id);
+    else if (item.path) void this.stage.control('switch', { path: item.path });
+  }
+
+  folderName() {
+    return this.stage.detail()?.cwd?.split(/[\\/]/).filter(Boolean).at(-1) || '—';
+  }
+
+  workspaceMatch() {
+    const cwd = this.stage.detail()?.cwd || '';
+    const query = this.query.trim().toLowerCase();
+    return !query || cwd.toLowerCase().includes(query);
+  }
+
+  resize(edge: 'left' | 'right', event: PointerEvent) {
+    if (!this.wide) return;
+    const startX = event.clientX;
+    const start = edge === 'left' ? this.leftWidth : this.rightWidth;
+    const move = (next: PointerEvent) => {
+      const delta = next.clientX - startX;
+      if (edge === 'left') this.leftWidth = Math.min(420, Math.max(188, start + delta));
+      else this.rightWidth = Math.min(560, Math.max(240, start - delta));
+    };
+    const stop = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', stop); };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', stop);
+  }
+
+  stamp(value?: number | null) {
+    if (typeof value !== 'number') return '—';
+    return new Date(value).toLocaleString(undefined, { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
+  }
+
+  formatCost(value?: number | null) {
+    if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
+    if (value === 0) return '$0';
+    return value < 0.01 ? `$${value.toFixed(4)}` : `$${value.toFixed(2)}`;
+  }
+
+  statusEntries() { return Object.entries(this.stage.detail()?.ui?.statuses || {}); }
+
+  contextNotes() { return this.run().messages.filter((item) => item.role === 'SYSTEM' || item.role === 'CONTEXT'); }
+  dialogue() { return this.run().messages.filter((item) => item.role !== 'SYSTEM' && item.role !== 'CONTEXT'); }
 
   chatEvents(events?: StageEvent[] | null) {
     return (events ?? []).filter((event) => ['user', 'assistant', 'tool_call', 'tool_result'].includes(event.type));
@@ -128,6 +232,31 @@ export class AppComponent implements OnInit, AfterViewChecked {
     });
   }
 
+  resumeSessions() {
+    return (this.stage.consoleState()?.sessions ?? []).filter((item) => item.path && item.id !== this.stage.selectedId());
+  }
+
+  resumeSelectedIndex() {
+    return Math.min(this.resumeIndex, Math.max(0, this.resumeSessions().length - 1));
+  }
+
+  onResumeKeydown(event: KeyboardEvent) {
+    if (event.isComposing) return;
+    if (event.key === 'Escape') {
+      event.preventDefault(); this.stage.picker.set(''); this.box?.nativeElement.focus(); return;
+    }
+    const rows = this.resumeSessions();
+    if (!rows.length) return;
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      this.resumeIndex = Math.max(0, Math.min(rows.length - 1, this.resumeSelectedIndex() + (event.key === 'ArrowDown' ? 1 : -1)));
+      queueMicrotask(() => this.resumeOptions?.get(this.resumeSelectedIndex())?.nativeElement.scrollIntoView({ block: 'nearest' }));
+    } else if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault();
+      void this.stage.control('switch', { path: rows[this.resumeSelectedIndex()].path });
+    }
+  }
+
   onKeydown(event: KeyboardEvent) {
     if (event.isComposing) return;
     if (event.key === 'Escape') {
@@ -136,6 +265,7 @@ export class AppComponent implements OnInit, AfterViewChecked {
     if (event.key.length === 1 || event.key === 'Backspace' || event.key === 'Delete') {
       this.menuIndex = 0; this.menuClosed = false;
     }
+    if (this.stage.picker() === 'resume') { this.onResumeKeydown(event); return; }
     const matches = this.commandOpen() ? this.commandMatches() : [];
     const selected = matches[Math.min(this.menuIndex, Math.max(matches.length - 1, 0))];
     if (matches.length && event.key === 'ArrowDown') {

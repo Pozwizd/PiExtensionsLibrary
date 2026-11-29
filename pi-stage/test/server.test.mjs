@@ -31,6 +31,8 @@ test("stage server requires a token and rejects path traversal", async (t) => {
 
   const unauthorized = await fetch(`http://127.0.0.1:${port}/state`);
   assert.equal(unauthorized.status, 401);
+  server.hub.upsert({ id: 'sensitive.js', events: [{ id: 'private', detail: 'Private transcript' }] });
+  assert.equal((await fetch(`http://127.0.0.1:${port}/sessions/sensitive.js`)).status, 401);
 
   const headers = { authorization: `Bearer ${token}` };
   const state = await fetch(`http://127.0.0.1:${port}/state`, { headers });
@@ -181,4 +183,63 @@ test('host rejects console publishers and contains asynchronous agent failures',
   assert.equal((await post('/sessions/owned/ui-response', { id: 'dialog', confirmed: false })).status, 200);
   assert.equal(answer.confirmed, false);
   assert.equal((await fetch(base + '/health', { headers })).status, 200);
+});
+
+test('management API requires auth/current session and never requests model discovery', async (t) => {
+  const port = await freePort();
+  const token = createAccessToken();
+  let calls = 0;
+  const server = await startStageServer({ port, token, agents: {
+    owns: (id) => id === 'owned',
+    preferences: async () => { calls++; return { providers: [{ id: 'fixture', oauth: true }], flow: null }; },
+    console: async () => { throw new Error('Model discovery unavailable'); },
+  }});
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${port}`;
+  assert.equal((await fetch(base + '/sessions/owned/management')).status, 401);
+  const headers = { authorization: `Bearer ${token}` };
+  assert.equal((await fetch(base + '/sessions/stale/management', { headers })).status, 409);
+  const response = await fetch(base + '/sessions/owned/management', { headers });
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).providers, [{ id: 'fixture', oauth: true }]);
+  assert.equal(calls, 1);
+  const unknown = await fetch(base + '/sessions/owned/unknown-api', { headers });
+  assert.equal(unknown.status, 404);
+  assert.equal((await unknown.json()).error, 'UNKNOWN_SESSION_ROUTE');
+});
+
+test('sdk mode skips catalog polling timer and accepts Authorization Bearer header', async (t) => {
+  const port = await freePort();
+  const token = createAccessToken();
+  const originalSetInterval = globalThis.setInterval;
+  let intervalCalls = 0;
+  globalThis.setInterval = (...args) => {
+    intervalCalls += 1;
+    return originalSetInterval(...args);
+  };
+  t.after(() => {
+    globalThis.setInterval = originalSetInterval;
+  });
+
+  const server = await startStageServer({
+    port,
+    token,
+    mode: 'sdk',
+    agents: {
+      owns: (id) => id === 'sdk-1',
+    },
+  });
+  t.after(() => server.close());
+  assert.equal(intervalCalls, 0);
+
+  const base = `http://127.0.0.1:${port}`;
+  assert.equal((await fetch(`${base}/health`)).status, 401);
+  assert.equal((await fetch(`${base}/sessions`)).status, 401);
+  const headers = { authorization: `Bearer ${token}` };
+  const health = await fetch(`${base}/health`, { headers });
+  assert.equal(health.status, 200);
+  assert.deepEqual(await health.json(), { ok: true, mode: 'sdk' });
+  const sessions = await fetch(`${base}/sessions`, { headers });
+  assert.equal(sessions.status, 200);
+  assert.deepEqual(await sessions.json(), { sessions: [] });
 });

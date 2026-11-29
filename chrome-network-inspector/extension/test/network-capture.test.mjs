@@ -49,6 +49,7 @@ const {
   sanitizeHeaders,
   startNetworkCapture,
   stopNetworkCapture,
+  _getDefaultCaptureManager,
 } = await import('../network-capture.js');
 
 test('structured bodies are redacted without exposing secret fields', () => {
@@ -156,4 +157,135 @@ test('navigation during deferred debugger attach cancels capture startup', async
   assert.equal(networkCaptureStatus().detachReason, 'cross-origin-navigation');
 
   chrome.debugger.attach = originalAttach;
+});
+
+test('two pi sessions can concurrently capture two different tabs in isolation', async () => {
+  const tabsById = new Map([
+    [101, { id: 101, title: 'App A', url: 'https://app-a.example/home' }],
+    [202, { id: 202, title: 'App B', url: 'https://app-b.example/home' }],
+  ]);
+  const originalGet = chrome.tabs.get;
+  chrome.tabs.get = async (tabId) => tabsById.get(tabId);
+
+  try {
+    createdAlarms.length = 0;
+    const statusA = await startNetworkCapture(tabsById.get(101), {
+      captureTtlMs: 120_000,
+      ownerClientId: 'pi-session-a',
+    });
+    const statusB = await startNetworkCapture(tabsById.get(202), {
+      captureTtlMs: 60_000,
+      ownerClientId: 'pi-session-b',
+    });
+
+    assert.equal(statusA.active, true);
+    assert.equal(statusA.tabId, 101);
+    assert.equal(statusB.active, true);
+    assert.equal(statusB.tabId, 202);
+    assert.equal(createdAlarms.at(-1)?.name, 'agentNetworkCaptureExpiry');
+
+    // Emit distinct CDP requests for each tab.
+    debuggerEvents.callbacks[0]({ tabId: 101 }, 'Network.requestWillBeSent', {
+      requestId: 'cdp-a-1',
+      request: { url: 'https://app-a.example/api/items', method: 'GET', headers: {} },
+    });
+    debuggerEvents.callbacks[0]({ tabId: 202 }, 'Network.requestWillBeSent', {
+      requestId: 'cdp-b-1',
+      request: { url: 'https://app-b.example/api/orders', method: 'POST', headers: {} },
+    });
+
+    const listA = listNetworkRequests({}, 'pi-session-a', 101);
+    const listB = listNetworkRequests({}, 'pi-session-b', 202);
+    assert.equal(listA.requests.length, 1);
+    assert.equal(listA.requests[0].url, 'https://app-a.example/api/items');
+    assert.equal(listB.requests.length, 1);
+    assert.equal(listB.requests[0].url, 'https://app-b.example/api/orders');
+
+    // Cross-session access to the other tab is rejected.
+    assert.throws(() => listNetworkRequests({}, 'pi-session-a', 202), /NETWORK_CAPTURE_OWNED/);
+    assert.throws(() => listNetworkRequests({}, 'pi-session-b', 101), /NETWORK_CAPTURE_OWNED/);
+
+    // Stopping session A leaves session B running.
+    await stopNetworkCapture('manual', 'pi-session-a', 101);
+    assert.equal(networkCaptureStatus('pi-session-a', 101).active, false);
+    assert.equal(networkCaptureStatus('pi-session-b', 202).active, true);
+
+    await stopNetworkCapture('manual', 'pi-session-b', 202);
+    assert.equal(networkCaptureStatus('pi-session-b', 202).active, false);
+  } finally {
+    chrome.tabs.get = originalGet;
+  }
+});
+
+test('pendingRequestExtras and pendingResponseExtras are bounded and cleaned up on completion and stop', async () => {
+  const tab = { id: 303, title: 'Leak Test', url: 'https://leak.example/' };
+  const originalGet = chrome.tabs.get;
+  chrome.tabs.get = async () => tab;
+
+  try {
+    await startNetworkCapture(tab, { captureTtlMs: 60_000, ownerClientId: 'pi-leak' });
+    const manager = _getDefaultCaptureManager();
+    const session = manager.getSessionByTabId(303);
+    assert.ok(session);
+
+    // Flood orphaned extraInfo events beyond the 500 cap.
+    for (let i = 0; i < 620; i += 1) {
+      debuggerEvents.callbacks[0]({ tabId: 303 }, 'Network.requestWillBeSentExtraInfo', {
+        requestId: `orphan-req-${i}`,
+        headers: { 'x-test': String(i) },
+      });
+      debuggerEvents.callbacks[0]({ tabId: 303 }, 'Network.responseReceivedExtraInfo', {
+        requestId: `orphan-res-${i}`,
+        headers: { 'x-res': String(i) },
+      });
+    }
+
+    assert.ok(session.pendingRequestExtras.size <= 500);
+    assert.ok(session.pendingResponseExtras.size <= 500);
+
+    // Specific pending extra is cleaned up on loadingFinished / loadingFailed.
+    debuggerEvents.callbacks[0]({ tabId: 303 }, 'Network.requestWillBeSentExtraInfo', {
+      requestId: 'fin-1',
+      headers: {},
+    });
+    debuggerEvents.callbacks[0]({ tabId: 303 }, 'Network.responseReceivedExtraInfo', {
+      requestId: 'fail-1',
+      headers: {},
+    });
+    assert.equal(session.pendingRequestExtras.has('fin-1'), true);
+    assert.equal(session.pendingResponseExtras.has('fail-1'), true);
+
+    debuggerEvents.callbacks[0]({ tabId: 303 }, 'Network.loadingFinished', { requestId: 'fin-1' });
+    debuggerEvents.callbacks[0]({ tabId: 303 }, 'Network.loadingFailed', { requestId: 'fail-1' });
+    assert.equal(session.pendingRequestExtras.has('fin-1'), false);
+    assert.equal(session.pendingResponseExtras.has('fail-1'), false);
+
+    // Stopping capture clears all remaining pending extras.
+    await stopNetworkCapture('manual', 'pi-leak', 303);
+    assert.equal(session.pendingRequestExtras.size, 0);
+    assert.equal(session.pendingResponseExtras.size, 0);
+  } finally {
+    chrome.tabs.get = originalGet;
+  }
+});
+
+test('setOnStateChange notifies badge listener on start and asynchronous debugger detach', async () => {
+  const tab = { id: 404, title: 'Badge Notify', url: 'https://notify.example/' };
+  const originalGet = chrome.tabs.get;
+  chrome.tabs.get = async () => tab;
+  const manager = _getDefaultCaptureManager();
+  let notifications = 0;
+  manager.setOnStateChange(() => { notifications += 1; });
+
+  try {
+    await startNetworkCapture(tab, { captureTtlMs: 60_000, ownerClientId: 'pi-notify' });
+    assert.equal(notifications, 1);
+
+    debuggerDetach.callbacks[0]({ tabId: 404 }, 'canceled_by_user');
+    assert.equal(notifications, 2);
+    assert.equal(networkCaptureStatus('pi-notify', 404).active, false);
+  } finally {
+    manager.setOnStateChange(null);
+    chrome.tabs.get = originalGet;
+  }
 });

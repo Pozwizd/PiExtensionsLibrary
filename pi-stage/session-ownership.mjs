@@ -1,12 +1,11 @@
 import { mkdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
-export function stageSessionDir() { return join(homedir(), '.pi', 'agent', 'stage', 'sessions'); }
-
-// Cooperative, exclusive ownership among Stage hosts. Never steal a lock automatically.
-export function acquireSessionStore(directory = stageSessionDir()) {
+// The SDK supplies the console-compatible project directory. This lock is only
+// cooperative among Stage hosts; a normal Pi console does not honor it.
+export function acquireSessionStore(directory) {
+  if (!directory) throw new Error('SESSION_STORE_REQUIRED');
   mkdirSync(directory, { recursive: true });
   const root = realpathSync(directory);
   const lock = join(root, '.stage-owner.json');
@@ -19,9 +18,9 @@ export function acquireSessionStore(directory = stageSessionDir()) {
   let released = false;
   return {
     root,
-    assertOwned(path) {
+    assertStored(path) {
       const resolved = realpathSync(path);
-      if (dirname(resolved) !== root || !resolved.endsWith('.jsonl')) throw new Error('SESSION_NOT_OWNED_BY_STAGE');
+      if (dirname(resolved) !== root || !resolved.endsWith('.jsonl')) throw new Error('SESSION_OUTSIDE_STORE');
       return resolved;
     },
     release() {

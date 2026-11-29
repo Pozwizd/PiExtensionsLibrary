@@ -1,13 +1,23 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { messageText } from "./journal.mjs";
+
+function managedPiCli() {
+  try {
+    const root = join(homedir(), ".pi", "agent", "install");
+    const version = readFileSync(join(root, "current-version"), "utf8").trim();
+    if (!/^[0-9A-Za-z._+-]+$/.test(version)) return;
+    return join(root, "releases", version, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js");
+  } catch { return undefined; }
+}
 
 export function resolvePiCli(explicit) {
   const appData = process.env.APPDATA || join(homedir(), "AppData", "Roaming");
   const candidates = [
     explicit,
     process.env.PI_CLI,
+    managedPiCli(),
     join(appData, "npm", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js"),
     join(homedir(), ".npm-global", "lib", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js"),
     "/usr/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",

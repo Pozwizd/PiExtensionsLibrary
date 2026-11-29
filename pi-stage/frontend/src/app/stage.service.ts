@@ -1,15 +1,28 @@
 import { Injectable, NgZone, signal } from '@angular/core';
 
-export interface StageEvent { id: string; type: string; title?: string; detail?: string; thinking?: string; streaming?: boolean; }
+export interface StageEvent { id: string; type: string; title?: string; detail?: string; thinking?: string; streaming?: boolean; ts?: number; }
+export interface StageLibraryItem { id: string; name?: string | null; cwd?: string; path?: string; }
 export interface StageDialog { id: string; method: 'select' | 'confirm' | 'input' | 'editor'; title: string; message?: string; options?: string[]; placeholder?: string; prefill?: string; expiresAt: number; }
+export interface StagePreferences { compactionEnabled: boolean; retryEnabled: boolean; hideThinkingBlock: boolean; transport: string; scope: string; projectOverrides: string[]; }
+export interface StageManagement {
+  settings?: StagePreferences;
+  providers: { id: string; name: string; oauth: boolean; apiKey: boolean; subscription: boolean; oauthLabel: string; storedType: string | null; configured: boolean }[];
+  flow: { id: string; providerId: string; method: string; status: string; message: string;
+    prompt?: { id: string; type: string; message: string; placeholder?: string; options?: { id: string; label: string; description?: string }[] } | null;
+    events: { type: string; url?: string; userCode?: string; message?: string; links?: { url: string; label: string }[] }[];
+  } | null;
+}
+export type StagePicker = 'model' | 'thinking' | 'resume' | 'name' | 'settings' | 'accounts';
 export interface StageSession {
   id: string; pid?: number; name: string; cwd: string; model: string; running: boolean; connected: boolean; ready: boolean;
   events: StageEvent[]; tools: string[]; commands: { name: string; description?: string; source?: string }[];
-  mode?: string; thinking?: string;
+  mode?: string; thinking?: string; management?: StageManagement | null;
+  stats?: { messages?: number; toolCalls?: number; tokens?: number; cost?: number | null; file?: string } | null;
   ui?: { dialogs: StageDialog[]; notices: { id: string; message: string; type: string }[]; statuses: Record<string, string> };
   context?: { occupancy?: { percent: number; usedTokens: number; contextWindow: number } | null; breakdown?: { systemTokens: number; toolsTokens: number; messageTokens: number } } | null;
 }
 export interface StageConsole {
+  management?: StageManagement;
   id: string; model: string; thinking: string; levels: string[];
   models: { provider: string; id: string; name: string }[];
   sessions: { id: string; name?: string | null; cwd?: string; path?: string }[];
@@ -24,8 +37,9 @@ export class StageService {
   readonly tab = signal<'traj' | 'ctx' | 'tree'>('traj');
   readonly tree = signal<{ leafId: string | null; nodes: { id: string; depth: number; label: string; role?: string; type?: string }[] } | null>(null);
   readonly consoleState = signal<StageConsole | null>(null);
-  readonly picker = signal<'model' | 'thinking' | 'resume' | 'name' | ''>('');
+  readonly picker = signal<StagePicker | ''>('');
   readonly pane = signal<'sessions' | 'chat' | 'side'>('chat');
+  readonly library = signal<StageLibraryItem[]>([]);
   readonly error = signal('');
   readonly connected = signal(false);
   readonly editorText = signal('');
@@ -39,7 +53,7 @@ export class StageService {
 
   start() {
     if (!this.token || this.source) return;
-    this.source = new EventSource(this.url('/events'));
+    this.source = new EventSource(this.sseUrl('/events'));
     this.source.onopen = () => this.zone.run(() => { this.connected.set(true); void this.load(); });
     this.source.onerror = () => this.zone.run(() => this.connected.set(false));
     this.source.onmessage = (event) => this.zone.run(() => {
@@ -59,7 +73,7 @@ export class StageService {
     if (changed) { this.detail.set(null); this.tree.set(null); this.picker.set(''); this.consoleState.set(null); }
     try {
       const row = await this.request(`/sessions/${encodeURIComponent(id)}`);
-      if (version === this.selectionVersion && id === this.selectedId()) this.detail.set(this.asSession(row));
+      if (version === this.selectionVersion && id === this.selectedId()) { this.detail.set(this.asSession(row)); void this.loadLibrary(id); }
     } catch (error) { if (version === this.selectionVersion) this.showError(error); }
   }
 
@@ -74,13 +88,24 @@ export class StageService {
     } catch (error) { this.showError(error); return false; }
   }
 
-  async openPicker(kind: 'model' | 'thinking' | 'resume' | 'name') {
+  async loadLibrary(id = this.selectedId()) {
+    if (!id) return;
+    try {
+      const data = await this.request(`/sessions/${encodeURIComponent(id)}/library`);
+      if (id === this.selectedId()) this.library.set(data.sessions || []);
+    } catch { /* Session search can stay stale; do not hide a composer error. */ }
+  }
+
+  async openPicker(kind: StagePicker) {
     const id = this.selectedId();
     if (!id) return false;
     try {
-      const data = await this.request(`/sessions/${encodeURIComponent(id)}/console`);
+      const managementOnly = kind === 'settings' || kind === 'accounts';
+      const data = await this.request(`/sessions/${encodeURIComponent(id)}/${managementOnly ? 'management' : 'console'}`);
       if (id !== this.selectedId()) return false;
-      this.consoleState.set(data); this.picker.set(kind); this.error.set(''); return true;
+      if (managementOnly) this.detail.update((row) => row ? { ...row, management: data } : row);
+      else this.consoleState.set(data);
+      this.picker.set(kind); this.error.set(''); return true;
     } catch (error) { this.showError(error); return false; }
   }
 
@@ -88,7 +113,7 @@ export class StageService {
     if (data.cancelled) { this.error.set(this.ru ? 'Действие отменено.' : 'Action cancelled.'); return false; }
     if (id !== this.selectedId()) return true; // Never redirect another selected session.
     if (data.tree) return this.loadTree();
-    if (data.picker) return this.openPicker(data.picker);
+    if (data.picker) return this.picker() === data.picker || this.openPicker(data.picker);
     if (data.id && data.id !== id) await this.select(data.id);
     if (data.editorText) this.editorText.set(data.editorText);
     return true;
@@ -101,7 +126,8 @@ export class StageService {
     if (replacement) this.replacingFrom = id;
     try {
       const data = await this.request(`/sessions/${encodeURIComponent(id)}/control`, { action, ...extra });
-      this.error.set(''); this.picker.set('');
+      this.error.set('');
+      if (!['login', 'logout', 'settings', 'auth-response', 'auth-cancel'].includes(action)) this.picker.set('');
       const ok = await this.applyResult(data, id);
       if (ok && this.tab() === 'tree') await this.loadTree();
       return ok;
@@ -162,12 +188,14 @@ export class StageService {
   }
   private showError(error: unknown) { this.error.set(error instanceof Error ? error.message : String(error)); }
   private async request(path: string, body?: unknown) {
-    const response = await fetch(this.url(path), body === undefined ? undefined : {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
-    });
+    const headers: Record<string, string> = { authorization: `Bearer ${this.token}` };
+    const init: RequestInit = body === undefined
+      ? { headers }
+      : { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify(body) };
+    const response = await fetch(new URL(path, location.href).href, init);
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
     return data;
   }
-  private url(path: string) { const url = new URL(path, location.href); url.searchParams.set('token', this.token); return url.href; }
+  private sseUrl(path: string) { const url = new URL(path, location.href); url.searchParams.set('token', this.token); return url.href; }
 }

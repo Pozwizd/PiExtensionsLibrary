@@ -13,7 +13,8 @@
       body {
         box-sizing: border-box;
         margin: 0;
-        min-width: 330px;
+        min-width: 380px;
+        max-width: 440px;
         padding: 14px;
       }
 
@@ -21,7 +22,7 @@
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 12px;
+        gap: 10px;
       }
 
       .title {
@@ -30,16 +31,19 @@
       }
 
       .status {
-        margin-top: 10px;
+        margin-top: 8px;
         font-size: 12px;
         font-weight: 600;
       }
 
-      .status[data-enabled="true"] { color: #16803a; }
+      .status[data-mode="off"] { color: #6b7280; }
+      .status[data-mode="read-only"] { color: #16803a; }
+      .status[data-mode="tab-control"] { color: #2563eb; }
       .network[data-active="true"] { color: #16803a; }
       .bridge[data-state="connected"] { color: #16803a; }
       .bridge[data-state="connecting"],
       .bridge[data-state="authenticating"],
+      .bridge[data-state="probing"],
       .bridge[data-state="unpaired"] { color: #b45309; }
       .bridge[data-state="disconnected"],
       .bridge[data-state="auth-failed"],
@@ -59,17 +63,17 @@
         opacity: 0.72;
       }
 
-      .tab-card {
+      .card {
         margin-top: 12px;
-        padding: 9px;
+        padding: 10px;
         border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
         border-radius: 8px;
       }
 
-      .tab-title {
+      .card-title {
         overflow: hidden;
         font-size: 12px;
-        font-weight: 600;
+        font-weight: 700;
         text-overflow: ellipsis;
         white-space: nowrap;
       }
@@ -80,25 +84,92 @@
         white-space: nowrap;
       }
 
+      .mode-group {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 6px;
+        margin-top: 8px;
+      }
+
+      .mode-btn {
+        margin-top: 0;
+        padding: 7px 6px;
+        font-size: 11px;
+        background: color-mix(in srgb, currentColor 10%, transparent);
+        color: inherit;
+        border: 1px solid color-mix(in srgb, currentColor 20%, transparent);
+      }
+
+      .mode-btn[aria-pressed="true"][data-mode="off"] {
+        background: #4b5563;
+        color: #fff;
+        border-color: #4b5563;
+      }
+
+      .mode-btn[aria-pressed="true"][data-mode="read-only"] {
+        background: #16803a;
+        color: #fff;
+        border-color: #16803a;
+      }
+
+      .mode-btn[aria-pressed="true"][data-mode="tab-control"] {
+        background: #2563eb;
+        color: #fff;
+        border-color: #2563eb;
+      }
+
+      .mode-btn[aria-pressed="true"][data-mode="full-control"] {
+        background: #ea580c;
+        color: #fff;
+        border-color: #ea580c;
+      }
+
+      .btn-warn {
+        background: #b45309;
+      }
+
+      .btn-secondary {
+        background: #4b5563;
+      }
+
+      .btn-small {
+        width: auto;
+        margin-top: 0;
+        padding: 4px 8px;
+        font-size: 11px;
+      }
+
       button,
       input[type="password"],
-      input[type="text"] {
+      input[type="text"],
+      select,
+      textarea {
         box-sizing: border-box;
         width: 100%;
+        font-family: inherit;
       }
 
       input[type="password"],
-      input[type="text"] {
+      input[type="text"],
+      select,
+      textarea {
         margin-top: 8px;
-        padding: 8px 10px;
+        padding: 7px 9px;
         border: 1px solid color-mix(in srgb, currentColor 25%, transparent);
         border-radius: 7px;
         background: transparent;
         color: inherit;
+        font-size: 12px;
+      }
+
+      textarea {
+        min-height: 62px;
+        resize: vertical;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       }
 
       button {
-        margin-top: 10px;
+        margin-top: 8px;
         padding: 8px 10px;
         border: 0;
         border-radius: 7px;
@@ -106,6 +177,7 @@
         color: white;
         cursor: pointer;
         font-weight: 600;
+        font-size: 12px;
       }
 
       button:disabled {
@@ -114,7 +186,9 @@
       }
 
       button:focus-visible,
-      .switch input:focus-visible + .slider {
+      select:focus-visible,
+      textarea:focus-visible,
+      input:focus-visible {
         outline: 3px solid #79a9ff;
         outline-offset: 2px;
       }
@@ -123,77 +197,97 @@
         min-height: 16px;
       }
 
-      .switch {
-        position: relative;
-        display: inline-block;
-        flex: 0 0 auto;
-        width: 44px;
-        height: 24px;
+      .list {
+        margin-top: 8px;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        max-height: 140px;
+        overflow-y: auto;
       }
 
-      .switch input {
-        position: absolute;
-        width: 1px;
-        height: 1px;
-        opacity: 0;
+      .list-item {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 6px 8px;
+        border-radius: 6px;
+        background: color-mix(in srgb, currentColor 7%, transparent);
+        font-size: 11px;
+        line-height: 1.3;
       }
 
-      .slider {
-        position: absolute;
-        cursor: pointer;
-        inset: 0;
-        border-radius: 999px;
-        background-color: #888;
-        transition: 0.2s;
+      .list-item-main {
+        min-width: 0;
+        flex: 1 1 auto;
       }
 
-      .slider::before {
-        position: absolute;
-        top: 3px;
-        left: 3px;
-        width: 18px;
-        height: 18px;
-        border-radius: 50%;
-        background-color: white;
-        content: "";
-        transition: 0.2s;
+      .mono {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        word-break: break-all;
       }
 
-      input:checked + .slider { background-color: #2f7cf6; }
-      input:checked + .slider::before { transform: translateX(20px); }
+      .outcome-ok { color: #16803a; font-weight: 700; }
+      .outcome-denied { color: #b45309; font-weight: 700; }
+      .outcome-error { color: #b42318; font-weight: 700; }
+
+      .btn-row {
+        display: flex;
+        gap: 6px;
+      }
+
+      .btn-row button {
+        flex: 1 1 0;
+      }
     </style>
   </head>
   <body>
-    <div class="row">
-      <div class="title">Доступ к активной вкладке</div>
-      <label class="switch">
-        <input id="toggle" type="checkbox" aria-label="Разрешить агенту читать активную вкладку" />
-        <span class="slider" aria-hidden="true"></span>
-      </label>
-    </div>
-
+    <div class="title">Agent Access &amp; Control</div>
     <div id="status" class="status" aria-live="polite"></div>
     <div id="bridge" class="bridge" aria-live="polite"></div>
 
-    <div class="tab-card">
-      <div class="tab-title">Pairing с локальным bridge</div>
-      <div class="hint">При первом запуске вставьте токен из файла <code>~/.pi/agent/chrome-network-inspector/bridge-token</code>. Он сохраняется только в локальном хранилище этого расширения.</div>
-      <input id="pairing-token" type="password" autocomplete="off" placeholder="64-символьный pairing token" aria-label="Pairing token локального bridge" />
-      <button id="pairing-save" type="button">Сохранить pairing token</button>
-      <button id="pairing-clear" type="button">Удалить pairing token</button>
-      <div id="pairing-status" class="result" aria-live="polite"></div>
+    <div class="card">
+      <div class="card-title">Режим доступа агента</div>
+      <div class="mode-group" role="group" aria-label="Режим доступа агента">
+        <button type="button" class="mode-btn" data-mode="off" aria-pressed="true">Выключен</button>
+        <button type="button" class="mode-btn" data-mode="read-only" aria-pressed="false">Только чтение</button>
+        <button type="button" class="mode-btn" data-mode="tab-control" aria-pressed="false">Вкладки</button>
+        <button type="button" class="mode-btn" data-mode="full-control" aria-pressed="false">Полный</button>
+      </div>
+      <div style="margin-top:6px;font-size:11px;opacity:0.75;">Полный: разрешает клики, ввод текста и действия со страницей на открытых вкладках.</div>
+      <button id="emergency-reset" type="button" class="btn-warn" disabled>Сбросить в Read-Only</button>
+      <div id="mode-result" class="result" aria-live="polite"></div>
     </div>
 
-    <div class="tab-card">
-      <div class="tab-title">Имя браузера в pi</div>
-      <div class="hint">Задайте различимое имя для этого профиля, например «Chrome — Работа».</div>
-      <input id="browser-label" type="text" maxlength="100" autocomplete="off" placeholder="Chrome — Работа" aria-label="Имя браузерного профиля" />
-      <button id="browser-label-save" type="button">Сохранить имя браузера</button>
-      <div id="browser-identity" class="result" aria-live="polite"></div>
+    <div class="card">
+      <div class="card-title">Политика доменов (Origin Policy)</div>
+      <div class="hint">По одному домену/шаблону на строку, например <code>bank.example.com</code> или <code>*.corp.local</code>.</div>
+      <select id="origin-policy-mode" aria-label="Режим политики доменов">
+        <option value="denylist">Denylist — Protected Origins (запрещены)</option>
+        <option value="allowlist">Allowlist — Allowed Origins (разрешены только они)</option>
+      </select>
+      <textarea id="origin-policy-list" placeholder="bank.example.com&#10;*.corp.local" aria-label="Список origin-шаблонов"></textarea>
+      <button id="origin-policy-save" type="button">Сохранить политику доменов</button>
+      <div id="origin-policy-status" class="result" aria-live="polite"></div>
     </div>
 
-    <div class="tab-card">
-      <div id="tab-title" class="tab-title">Определение активной вкладки…</div>
+    <div class="card">
+      <div class="card-title">Активные блокировки вкладок (Tab Locks)</div>
+      <div id="locks-list" class="list">
+        <div class="hint">Нет активных блокировок</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">Журнал действий (Audit Log)</div>
+      <div id="audit-list" class="list">
+        <div class="hint">Нет записей</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div id="tab-title" class="card-title">Определение активной вкладки…</div>
       <div id="tab-url" class="tab-url"></div>
       <button id="test" type="button" disabled>Проверить чтение вкладки</button>
       <div id="test-result" class="result" aria-live="polite"></div>
@@ -201,7 +295,23 @@
       <div id="network-status" class="result network" aria-live="polite"></div>
     </div>
 
-    <div class="hint">Текст извлекается только по запросу агента. Сетевая запись запускается отдельно и использует Chrome Debugger API. Cookie и заголовки авторизации передаются агенту только при явном запросе sensitive-режима.</div>
+    <div class="card">
+      <div class="card-title">Pairing с локальным bridge</div>
+      <div class="hint">Вставьте токен из файла <code>~/.pi/agent/chrome-network-inspector/bridge-token</code>.</div>
+      <input id="pairing-token" type="password" autocomplete="off" placeholder="64-символьный pairing token" aria-label="Pairing token локального bridge" />
+      <div class="btn-row">
+        <button id="pairing-save" type="button">Сохранить</button>
+        <button id="pairing-clear" type="button" class="btn-secondary">Удалить</button>
+      </div>
+      <div id="pairing-status" class="result" aria-live="polite"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">Имя браузера в pi</div>
+      <input id="browser-label" type="text" maxlength="100" autocomplete="off" placeholder="Chrome — Работа" aria-label="Имя браузерного профиля" />
+      <button id="browser-label-save" type="button">Сохранить имя браузера</button>
+      <div id="browser-identity" class="result" aria-live="polite"></div>
+    </div>
 
     <script src="popup.js"></script>
   </body>

@@ -1,96 +1,152 @@
 @if (!stage.hasToken) {
-  <p class="gate">{{ stage.ru ? 'Запустите npm run stage.' : 'Start with npm run stage.' }}</p>
+  <p class="gate">{{ stage.ru ? 'Запустите pi-stage.' : 'Start with pi-stage.' }}</p>
 } @else {
   <app-extension-ui />
-  <div class="shell" [attr.data-pane]="stage.pane()">
-    <aside class="sessions">
+  <app-preferences />
+  <div class="shell" [class.layout-wide]="wide" [style.grid-template-columns]="wide ? grid() : null" [attr.data-pane]="stage.pane()">
+    <aside class="sessions" [class.collapsed]="wide && !leftOpen">
       <header>
-        <p class="mark">Stage</p>
-        <p class="k">{{ stage.ru ? 'Сессии' : 'Sessions' }}</p>
+        <div>
+          <p class="mark">Stage</p>
+          <p class="k">{{ stage.ru ? 'Проект' : 'Project' }}</p>
+        </div>
+        <button type="button" class="icon" (click)="leftOpen = false" [attr.aria-label]="stage.ru ? 'Свернуть' : 'Collapse'">⟨</button>
       </header>
+      <button class="new-session" type="button" [disabled]="!stage.detail()?.ready || stage.detail()?.running" (click)="stage.control('new')">{{ stage.ru ? 'Новая сессия' : 'New session' }}</button>
+      <input class="finder" [(ngModel)]="query" [placeholder]="stage.ru ? 'Поиск сессий' : 'Search sessions'" />
       <div class="pane" appScrollRail>
-      <div class="list scroller">
-        @for (item of stage.sessions(); track item.id) {
-          <button type="button" class="session" [class.on]="item.id === stage.selectedId()" (click)="stage.select(item.id)">
-            <strong><i class="dot" [class.live]="item.connected && item.running"></i>{{ item.name || item.id.slice(0, 8) }}</strong>
-            <small>{{ item.model }} · {{ item.cwd }}</small>
-          </button>
-        } @empty {
-          <p class="muted">{{ stage.ru ? 'Сессия ещё не появилась.' : 'No session yet.' }}</p>
-        }
-      </div>
+        <div class="list scroller">
+          @if (workspaceMatch()) {
+            <section>
+              <p class="k">{{ stage.ru ? 'Рабочая папка' : 'Workspace' }}</p>
+              <p class="workspace" [title]="stage.detail()?.cwd || ''"><strong>{{ folderName() }}</strong><small>{{ stage.detail()?.cwd }}</small></p>
+            </section>
+          }
+          <section>
+            <button type="button" class="section" (click)="pluginsOpen = !pluginsOpen"><span class="k">{{ stage.ru ? 'Инструменты' : 'Plugins' }} · {{ stage.detail()?.tools?.length || 0 }}</span><span>{{ pluginsOpen ? '▾' : '▸' }}</span></button>
+            @if (pluginsOpen) {
+              <ul class="tools">
+                @for (tool of stage.detail()?.tools || []; track tool) { <li [title]="tool">{{ tool }}</li> }
+                @if (!stage.detail()?.tools?.length) { <li>{{ stage.ru ? 'Инструменты ещё не сообщены.' : 'No tools reported yet.' }}</li> }
+              </ul>
+            }
+          </section>
+          <section>
+            <p class="k">{{ stage.ru ? 'Сессии' : 'Sessions' }}</p>
+            @for (item of savedRows(); track item.path || item.id) {
+              <button type="button" class="session" [class.on]="item.id === stage.selectedId()" (click)="openSaved(item)">
+                <strong><i class="dot" [class.live]="item.live"></i>{{ item.name || item.id.slice(0, 8) }}</strong>
+                <small>{{ item.live ? (stage.ru ? 'сейчас' : 'live') : stamp(item.stamp) }}</small>
+              </button>
+            } @empty {
+              <p class="muted">{{ stage.ru ? 'Сессий по запросу нет.' : 'No matching sessions.' }}</p>
+            }
+          </section>
+        </div>
       </div>
     </aside>
+    <div class="gutter" (pointerdown)="resize('left', $event)"></div>
 
     <main>
       <header>
         <div>
+          @if (wide && !leftOpen) { <button type="button" class="icon" (click)="leftOpen = true">⟩</button> }
           <h1>{{ stage.detail()?.name || 'Stage' }}</h1>
           <p class="k">{{ stage.detail()?.model }} {{ stage.detail()?.thinking ? '· ' + stage.detail()?.thinking : '' }} {{ stage.detail()?.connected === false ? (stage.ru ? '· не в сети' : '· offline') : '' }}</p>
         </div>
-        @if (stage.detail()?.connected) {
-          <button class="stop" type="button" (click)="stage.abort()">{{ stage.ru ? 'Стоп' : 'Stop' }}</button>
-        }
+        <div class="header-actions">
+          <button type="button" [disabled]="!stage.detail()?.ready" (click)="stage.openPicker('settings')">{{ stage.ru ? 'Настройки' : 'Settings' }}</button>
+          @if (stage.detail()?.connected) { <button class="stop" type="button" (click)="stage.abort()">{{ stage.ru ? 'Стоп' : 'Stop' }}</button> }
+          @if (wide && !rightOpen) { <button type="button" class="icon" (click)="rightOpen = true">⟨</button> }
+        </div>
       </header>
+      <div class="tabs">
+        <button type="button" [class.on]="stage.tab() === 'traj'" (click)="stage.tab.set('traj')">{{ stage.ru ? 'Чат' : 'Chat' }}</button>
+        <button type="button" [class.on]="stage.tab() === 'ctx'" (click)="stage.tab.set('ctx')">{{ stage.ru ? 'Траектория' : 'Trajectory' }}</button>
+        <button type="button" [class.on]="stage.tab() === 'tree'" (click)="stage.loadTree()">{{ stage.ru ? 'Дерево' : 'Tree' }}</button>
+      </div>
+      <app-timeline [run]="run()" [selected]="selectedEventId" [ru]="stage.ru" (pick)="selectEvent($event)" />
       <div class="pane" appScrollRail>
-      <div class="log scroller" #log (scroll)="onLogScroll()">
-        @for (event of chatEvents(stage.detail()?.events ?? []); track trackEvent($index, event)) {
-          @if (event.type === 'user') {
-            <article class="user rise">{{ plain(event.detail) }}</article>
-          } @else if (event.type === 'assistant') {
-            <article class="assistant rise" [class.streaming]="event.streaming">
-              @if (event.thinking) { <pre class="think">{{ plain(event.thinking) }}</pre> }
-              <p>{{ plain(event.detail) }}</p>
-            </article>
-          } @else {
-            <article class="tool step" [class.open]="openSteps.has(event.id)">
-              <button type="button" class="step-toggle" (click)="toggleStep(event.id)" [attr.aria-expanded]="openSteps.has(event.id)">
-                <span class="caret">{{ openSteps.has(event.id) ? '▾' : '▸' }}</span>
-                <span class="k">{{ toolLabel(event) }}</span>
-              </button>
-              @if (openSteps.has(event.id) && event.detail) {
-                <pre>{{ plain(event.detail) }}</pre>
+        @if (stage.tab() === 'ctx') {
+          <ol class="traj fade scroller">
+            @for (event of stage.detail()?.events ?? []; track trackEvent($index, event)) {
+              <li class="step" [class.open]="openSteps.has(event.id)" [class.on]="event.id === selectedEventId">
+                <button type="button" class="step-toggle" (click)="selectEvent(event.id); toggleStep(event.id)" [attr.aria-expanded]="openSteps.has(event.id)">
+                  <span class="caret">{{ openSteps.has(event.id) ? '▾' : '▸' }}</span>
+                  <span class="k">{{ event.type }} · {{ plain(event.title) || event.id }}</span>
+                </button>
+                @if (openSteps.has(event.id)) {
+                  @if (event.thinking && !stage.detail()?.management?.settings?.hideThinkingBlock) { <pre>{{ plain(event.thinking) }}</pre> }
+                  @if (event.detail) { <pre>{{ plain(event.detail) }}</pre> }
+                }
+              </li>
+            }
+          </ol>
+        } @else if (stage.tab() === 'tree') {
+          <ol class="tree fade scroller">
+            @for (node of stage.tree()?.nodes ?? []; track node.id) {
+              <li [style.padding-left.px]="8 + node.depth * 14" [class.on]="node.id === stage.tree()?.leafId">
+                <button type="button" [disabled]="stage.detail()?.running" (click)="stage.control('navigate', { entryId: node.id })">
+                  <span class="k">{{ node.role || node.type }}</span><span>{{ node.label }}</span>
+                </button>
+              </li>
+            } @empty { <li class="muted">{{ stage.ru ? 'Дерево появится после первого сообщения.' : 'The tree appears after the first message.' }}</li> }
+          </ol>
+        } @else {
+          <div class="log scroller" #log (scroll)="onLogScroll()">
+            @if (contextNotes().length) {
+              <details class="context-note">
+                <summary>{{ stage.ru ? 'Контекст запуска' : 'Run context' }}</summary>
+                @for (message of contextNotes(); track message.id) {
+                  <p [class.on]="message.id === selectedEventId" (click)="selectEvent(message.id)"><strong>{{ message.role }}</strong> {{ plain(message.detail) }}</p>
+                }
+              </details>
+            }
+            @for (message of dialogue(); track message.id) {
+              @if (message.role === 'TOOL' || message.role === 'RESULT') {
+                <article class="tool-row" [class.on]="message.id === selectedEventId" (click)="selectEvent(message.id); toggleStep(message.id)">
+                  <header><span class="role">{{ message.role === 'TOOL' ? (stage.ru ? 'вызов' : 'call') : (stage.ru ? 'результат' : 'result') }}</span><span>{{ message.title }}</span></header>
+                  @if (openSteps.has(message.id)) { <pre>{{ plain(message.detail) }}</pre> }
+                </article>
+              } @else {
+                <article [class]="message.role.toLowerCase()" [class.on]="message.id === selectedEventId" [class.streaming]="message.streaming" (click)="selectEvent(message.id)">
+                  <header><span class="role">{{ message.role }}</span><span class="k">{{ message.turn ? (stage.ru ? 'Ход ' : 'Turn ') + message.turn : '' }} {{ message.step ? '· ' + message.step : '' }}</span></header>
+                  @if (message.thinking && !stage.detail()?.management?.settings?.hideThinkingBlock) { <pre class="think">{{ plain(message.thinking) }}</pre> }
+                  <p>{{ plain(message.detail) }}</p>
+                </article>
               }
-            </article>
-          }
-        } @empty {
-          <p class="muted">{{ stage.ru ? 'В этой сессии пока нет сообщений.' : 'This session has no messages yet.' }}</p>
+            } @empty { <p class="muted">{{ stage.ru ? 'В этой сессии пока нет сообщений.' : 'This session has no messages yet.' }}</p> }
+            @if (stage.error()) { <p class="error">{{ stage.error() }}</p> }
+          </div>
         }
-        @if (stage.error()) { <p class="error">{{ stage.error() }}</p> }
+        @if (away && stage.tab() !== 'ctx' && stage.tab() !== 'tree') {
+          <button class="latest" type="button" (click)="jumpLatest()">{{ stage.ru ? 'К последним' : 'Latest' }}</button>
+        }
       </div>
-      @if (away) {
-        <button class="latest" type="button" (click)="jumpLatest()">{{ stage.ru ? 'К последним' : 'Latest' }}</button>
-      }
-      </div>
-      <form class="composer" (ngSubmit)="submit()">
+      <form class="composer" [attr.data-thinking]="stage.detail()?.thinking || ''" (ngSubmit)="submit()">
         @if (!stage.connected()) { <p class="error">{{ stage.ru ? 'Соединение потеряно. Черновик сохранён; сообщение не будет повторено автоматически.' : 'Disconnected. Draft retained; no automatic resend.' }}</p> }
         @if (stage.editorText()) { <button type="button" (click)="draft = stage.editorText(); stage.editorText.set('')">{{ stage.ru ? 'Вставить текст выбранной ветки' : 'Insert branch text' }}</button> }
-        @if (stage.picker()) { <button type="button" (click)="stage.picker.set('')">{{ stage.ru ? 'Закрыть меню' : 'Close menu' }}</button> }
+        @if (stage.picker() && stage.picker() !== 'settings' && stage.picker() !== 'accounts') { <button type="button" (click)="stage.picker.set('')">{{ stage.ru ? 'Закрыть меню' : 'Close menu' }}</button> }
         @if (stage.picker() === 'model') {
-          <div class="command-pop">
-            <div class="commands">
-              @for (model of stage.consoleState()?.models ?? []; track model.provider + model.id) {
-                <button type="button" (click)="stage.control('model', { provider: model.provider, modelId: model.id })"><span>{{ model.provider }}/{{ model.id }}</span><small>{{ model.name }}</small></button>
-              }
-            </div>
-          </div>
+          <div class="command-pop"><div class="commands">
+            @for (model of stage.consoleState()?.models ?? []; track model.provider + model.id) {
+              <button type="button" (click)="stage.control('model', { provider: model.provider, modelId: model.id })"><span>{{ model.provider }}/{{ model.id }}</span><small>{{ model.name }}</small></button>
+            }
+          </div></div>
         }
         @if (stage.picker() === 'thinking') {
-          <div class="command-pop">
-            <div class="commands">
-              @for (level of stage.consoleState()?.levels ?? []; track level) {
-                <button type="button" (click)="stage.control('thinking', { level })"><span>{{ level }}</span></button>
-              }
-            </div>
-          </div>
+          <div class="command-pop"><div class="commands">
+            @for (level of stage.consoleState()?.levels ?? []; track level) { <button type="button" (click)="stage.control('thinking', { level })"><span>{{ level }}</span></button> }
+          </div></div>
         }
         @if (stage.picker() === 'resume') {
-          <div class="command-pop">
-            <div class="commands">
-              @for (item of stage.consoleState()?.sessions ?? []; track item.path || item.id) {
-                <button type="button" [disabled]="!item.path" (click)="stage.control('switch', { path: item.path })"><span>{{ item.name || item.id.slice(0, 8) }}</span><small>{{ item.cwd }}</small></button>
-              }
+          <div class="command-pop resume-pop">
+            <div class="commands" role="listbox" (keydown)="onResumeKeydown($event)">
+              @for (item of resumeSessions(); track item.path; let i = $index) {
+                <button #resumeOption type="button" role="option" [class.on]="i === resumeSelectedIndex()" [attr.aria-selected]="i === resumeSelectedIndex()" (mouseenter)="resumeIndex = i" (focus)="resumeIndex = i" (click)="stage.control('switch', { path: item.path })"><span>{{ item.name || item.id.slice(0, 8) }}</span><small>{{ item.cwd }} · {{ item.id.slice(0, 8) }}</small></button>
+              } @empty { <p class="muted">{{ stage.ru ? 'Других сохранённых сессий этого проекта пока нет. Stage и консоль Pi используют общую историю. Сессия сохраняется после первого сообщения.' : 'No other saved sessions for this project. Stage and Pi console share history. A session is saved after its first message.' }}</p> }
             </div>
+            <p class="command-help">{{ stage.ru ? 'Сессии Pi · ↑↓ выбор · Enter открыть · Esc закрыть' : 'Pi sessions · ↑↓ select · Enter resume · Esc close' }}</p>
           </div>
         }
         @if (stage.picker() === 'name') {
@@ -104,8 +160,7 @@
             <div class="commands" role="listbox">
               @for (command of commandMatches(); track command.name; let i = $index) {
                 <button #option type="button" role="option" [class.on]="i === selectedIndex()" (mouseenter)="menuIndex = i" (click)="useCommand(command.name, true)">
-                  <span>/{{ command.name }}</span>
-                  <small>{{ command.description }}</small>
+                  <span>/{{ command.name }}</span><small>{{ command.description }}</small>
                 </button>
               }
             </div>
@@ -118,71 +173,63 @@
         </button>
         <p class="hint">{{ stage.ru ? 'Enter — отправить, Shift+Enter — новая строка' : 'Enter to send, Shift+Enter for a new line' }}</p>
       </form>
+      <footer class="statusline">
+        <span [title]="stage.detail()?.cwd || ''">{{ folderName() }}</span>
+        <button type="button" [disabled]="!stage.detail()?.ready || stage.detail()?.running" (click)="stage.openPicker('model')">{{ stage.detail()?.model || 'model' }}</button>
+        <button type="button" [disabled]="!stage.detail()?.ready || stage.detail()?.running" (click)="stage.openPicker('thinking')">{{ stage.detail()?.thinking || 'thinking' }}</button>
+        @if (stage.detail()?.context?.occupancy; as occupancy) { <span>{{ occupancy.percent }}% · {{ tokens(occupancy.usedTokens) }}/{{ tokens(occupancy.contextWindow) }}</span> }
+        @if (stage.detail()?.stats?.tokens != null) { <span [title]="stage.detail()?.stats?.file || ''">{{ tokens(stage.detail()?.stats?.tokens) }} tok · {{ formatCost(stage.detail()?.stats?.cost) }}</span> }
+        @if (stage.detail()?.running) { <span class="live-label">{{ stage.ru ? 'работает' : 'working' }}</span> }
+        @for (entry of statusEntries(); track entry[0]) { <span>{{ entry[0] }} {{ entry[1] }}</span> }
+      </footer>
     </main>
+    <div class="gutter" (pointerdown)="resize('right', $event)"></div>
 
-    <aside class="side">
+    <aside class="side inspector" [class.collapsed]="wide && !rightOpen">
+      <header>
+        <div>
+          <p class="k">{{ selectedMessage() ? selectedMessage()!.role + ' · ' + (stage.ru ? 'ход ' : 'turn ') + selectedMessage()!.turn + ' · ' + selectedMessage()!.step : (stage.ru ? 'Сессия' : 'Session') }}</p>
+          <h2>{{ selectedMessage()?.title || stage.detail()?.name || 'Stage' }}</h2>
+        </div>
+        <button type="button" class="icon" (click)="rightOpen = false; selectedEventId = ''" [attr.aria-label]="stage.ru ? 'Закрыть' : 'Close'">×</button>
+      </header>
       <div class="tabs">
-        <button type="button" [class.on]="stage.tab() === 'traj'" (click)="stage.tab.set('traj')">{{ stage.ru ? 'Траектория' : 'Trajectory' }}</button>
-        <button type="button" [class.on]="stage.tab() === 'ctx'" (click)="stage.tab.set('ctx')">{{ stage.ru ? 'Контекст' : 'Context' }}</button>
-        <button type="button" [class.on]="stage.tab() === 'tree'" (click)="stage.loadTree()">{{ stage.ru ? 'Дерево' : 'Tree' }}</button>
+        <button type="button" [class.on]="inspectorTab === 'summary'" (click)="inspectorTab = 'summary'">{{ stage.ru ? 'Сводка' : 'Summary' }}</button>
+        <button type="button" [class.on]="inspectorTab === 'preview'" (click)="inspectorTab = 'preview'">{{ stage.ru ? 'Просмотр' : 'Preview' }}</button>
+        <button type="button" [class.on]="inspectorTab === 'raw'" (click)="inspectorTab = 'raw'">Raw</button>
       </div>
       <div class="pane" appScrollRail>
-      @if (stage.tab() === 'traj') {
-        <ol class="traj fade scroller">
-          @for (event of stage.detail()?.events ?? []; track trackEvent($index, event)) {
-            <li class="step" [class.open]="openSteps.has(event.id)">
-              <button type="button" class="step-toggle" (click)="toggleStep(event.id)" [attr.aria-expanded]="openSteps.has(event.id)">
-                <span class="caret">{{ openSteps.has(event.id) ? '▾' : '▸' }}</span>
-                <span class="k">{{ event.type }} · {{ plain(event.title) || event.id }}</span>
-              </button>
-              @if (openSteps.has(event.id)) {
-                @if (event.thinking) { <pre>{{ plain(event.thinking) }}</pre> }
-                @if (event.detail) { <pre>{{ plain(event.detail) }}</pre> }
-                @if (!event.detail && !event.thinking) { <p class="muted">{{ stage.ru ? 'Без деталей.' : 'No details.' }}</p> }
-              }
-            </li>
-          }
-        </ol>
-      } @else if (stage.tab() === 'tree') {
-        <ol class="tree fade scroller">
-          @for (node of stage.tree()?.nodes ?? []; track node.id) {
-            <li [style.padding-left.px]="8 + node.depth * 14" [class.on]="node.id === stage.tree()?.leafId">
-              <button type="button" [disabled]="stage.detail()?.running" (click)="stage.control('navigate', { entryId: node.id })">
-                <span class="k">{{ node.role || node.type }}</span>
-                <span>{{ node.label }}</span>
-              </button>
-            </li>
-          } @empty {
-            <li class="muted">{{ stage.ru ? 'Дерево появится после запуска npm run stage.' : 'The tree appears after npm run stage.' }}</li>
-          }
-        </ol>
-      } @else {
         <div class="ctx fade scroller">
-          @if (stage.detail()?.context?.occupancy; as occupancy) {
-            <p class="figure">{{ occupancy.percent }}% · ~{{ tokens(occupancy.usedTokens) }} / {{ tokens(occupancy.contextWindow) }}</p>
-            <div class="meter">
-              @for (row of rows(); track row[0]) {
-                <i [style.width.%]="width(row[0])" [style.background]="row[2]"></i>
-              }
-            </div>
-            @for (row of rows(); track row[0]) {
-              <div class="row">
-                <span><i class="swatch" [style.background]="row[2]"></i>{{ row[1] }}</span>
-                <span>~{{ tokens(breakdownValue(row[0])) }}</span>
-              </div>
+          @if (inspectorTab === 'summary') {
+            <dl>
+              <dt>{{ stage.ru ? 'Источник' : 'Source' }}</dt><dd>{{ selectedMessage()?.id || stage.detail()?.id || '—' }}</dd>
+              <dt>{{ stage.ru ? 'Статус' : 'Status' }}</dt><dd>{{ selectedMessage()?.status || (stage.detail()?.running ? 'running' : 'idle') }}</dd>
+              <dt>{{ stage.ru ? 'Токены' : 'Tokens' }}</dt><dd>{{ selectedMessage()?.estimateTokens != null ? '~' + selectedMessage()!.estimateTokens : (stage.detail()?.context?.occupancy ? tokens(stage.detail()?.context?.occupancy?.usedTokens) + ' / ' + tokens(stage.detail()?.context?.occupancy?.contextWindow) : '—') }}</dd>
+              <dt>{{ stage.ru ? 'Начало' : 'Started' }}</dt><dd>{{ stamp(selectedMessage()?.ts) }}</dd>
+              <dt>{{ stage.ru ? 'Длительность запуска' : 'Run duration' }}</dt><dd>{{ durationLabel() }}</dd>
+              <dt>TTFT</dt><dd>{{ stage.ru ? 'не записано' : 'not recorded' }}</dd>
+              <dt>{{ stage.ru ? 'Генерация' : 'Generation' }}</dt><dd>{{ stage.ru ? 'не записано' : 'not recorded' }}</dd>
+              <dt>{{ stage.ru ? 'Скорость' : 'Throughput' }}</dt><dd>{{ stage.ru ? 'не записано' : 'not recorded' }}</dd>
+            </dl>
+            @if (selectedMessage()?.thinking && !stage.detail()?.management?.settings?.hideThinkingBlock) {
+              <details open><summary>{{ stage.ru ? 'Размышление' : 'Thinking' }}</summary><pre>{{ plain(selectedMessage()?.thinking) }}</pre></details>
             }
-            <p class="muted">{{ (stage.detail()?.tools || []).join(', ') }}</p>
+            @if (stage.detail()?.context?.occupancy; as occupancy) {
+              <p class="figure">{{ occupancy.percent }}% · ~{{ tokens(occupancy.usedTokens) }} / {{ tokens(occupancy.contextWindow) }}</p>
+              <div class="meter">@for (row of rows(); track row[0]) { <i [style.width.%]="width(row[0])" [style.background]="row[2]"></i> }</div>
+            }
+          } @else if (inspectorTab === 'preview') {
+            <pre>{{ plain(selectedMessage()?.detail) || (stage.ru ? 'Выберите ход или вызов.' : 'Select a turn or call.') }}</pre>
           } @else {
-            <p class="muted">{{ stage.ru ? 'Цифра провайдера ещё не пришла.' : 'No provider figure yet.' }}</p>
+            <pre class="code">{{ selectedMessage() | json }}</pre>
           }
         </div>
-      }
       </div>
     </aside>
   </div>
   <nav class="mobile">
     <button type="button" [class.on]="stage.pane() === 'sessions'" (click)="stage.pane.set('sessions')">{{ stage.ru ? 'Сессии' : 'Sessions' }}</button>
     <button type="button" [class.on]="stage.pane() === 'chat'" (click)="stage.pane.set('chat')">{{ stage.ru ? 'Чат' : 'Chat' }}</button>
-    <button type="button" [class.on]="stage.pane() === 'side'" (click)="stage.pane.set('side')">{{ stage.ru ? 'Контекст' : 'Context' }}</button>
+    <button type="button" [class.on]="stage.pane() === 'side'" (click)="stage.pane.set('side')">{{ stage.ru ? 'Инспектор' : 'Inspector' }}</button>
   </nav>
 }

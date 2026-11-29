@@ -1,0 +1,20 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "allowJs": true,
+    "checkJs": false,
+    "allowImportingTsExtensions": true,
+    "typeRoots": ["./pi-stage/frontend/node_modules/@types"],
+    "types": ["node"]
+  },
+  "include": [
+    "chrome-network-inspector/extension/protocol/types.d.ts",
+    "chrome-network-inspector/adapter/**/*.ts",
+    "pi-stage/frontend/src/app/run-model.ts"
+  ]
+}
