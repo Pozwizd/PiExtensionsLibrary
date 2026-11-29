@@ -1,10 +1,12 @@
 # Chrome Active Tab Inspector
 
-Локальный продукт для управляемого анализа и контроля вкладок и окон Chrome из pi (Bridge Protocol v5). Он объединяет три модульных слоя, работающих как единая цепочка:
+Локальный инструмент Pi для чтения страниц, проверки сети и управления вкладками и окнами Chrome через Bridge Protocol v5. Он объединяет три модульных слоя, работающих как единая цепочка:
 
 ```text
 pi session (TUI / pi-stage) → authenticated HTTP + clientId → auto-started browser router (v5) → browserId-routed WebSocket → selected browser profile → selected / managed tab
 ```
+
+[К README](../README.md) · [Loopback Bridge](bridge/README.md) · [Расширение Chrome](extension/README.md) · [Диагностика](../docs/setup.md#что-делать-при-ошибке)
 
 ## Модульная архитектура
 
@@ -26,9 +28,8 @@ chrome-network-inspector/
 │   ├── core/                 # settings-store, permissions-guard, tab-lock-manager, badge-status, command-dispatcher
 │   ├── transport/            # bridge-client.js (WebSocket transport client: AUTH, heartbeat, reconnect)
 │   ├── inspection/           # tab-resolver, snapshot-store, text-extractor, image-extractor, screenshot
-│   ├── injected/             # outline-extractor.js и image-inventory.js для chrome.scripting.executeScript
+│   ├── injected/             # outline-extractor.js, image-inventory.js и dom-interactor.js
 │   ├── control/              # tab-controller.js (включая tabGroups Pi · <id>), window-controller.js, page-controller.js, wait-for-load.js
-│   ├── injected/             # outline-extractor.js (@eN refs), dom-interactor.js
 │   ├── network/              # capture-manager (per-tab Map<tabId, CaptureSession>), cdp-event-handler, exchange-serializer, record-store
 │   ├── popup.html            # popup UI (accessMode, origin policy, locks, audit log)
 │   └── popup.js              # логика popup UI
@@ -86,12 +87,12 @@ Capture ведётся **независимо по каждой вкладке**
 
 ### Режимы доступа (`accessMode`)
 
-В popup расширения для каждого профиля выбирается один из трёх режимов:
+Режим выбирается отдельно для каждого профиля. При первой установке доступ выключен.
 
 | Режим | Поведение |
 |---|---|
 | `off` | Доступ агента полностью отключён (`ACCESS_DISABLED`). |
-| `read-only` | **Режим по умолчанию** при включении доступа и при миграции со старого boolean-переключателя. Разрешены только чтение вкладок, скриншоты, изображения и сетевая запись; любые мутации вкладок/окон отклоняются с `CONTROL_MODE_REQUIRED`. |
+| `read-only` | Режим для чтения и результат миграции ранее включённого доступа. Разрешены только чтение вкладок, скриншоты, изображения и сетевая запись. Мутации вкладок/окон отклоняются с `CONTROL_MODE_REQUIRED`. |
 | `tab-control` | Явный opt-in пользователя. Разрешает `manage_browser_tab` и `manage_browser_window` в рамках политики origins, leases, квот и guardrails. |
 | `full-control` | Явный opt-in пользователя («Полный», бейдж `FULL`). Разрешает всё из `tab-control` плюс `interact_with_page` (клики, ввод текста, `select`, клавиши, прокрутка и `wait` с `@eN`-ссылками). |
 
@@ -121,7 +122,7 @@ Capture ведётся **независимо по каждой вкладке**
 Из корня `PiExtensionsLibrary`:
 
 ```bash
-npm install
+npm install --ignore-scripts --no-package-lock
 ```
 
 Bridge вручную запускать не требуется. Pi adapter поднимает его как локальный фоновый процесс при старте сессии (и повторяет попытку при первом browser-tool вызове) и повторно использует уже работающий экземпляр. Ручной режим остаётся доступен:
@@ -137,12 +138,7 @@ npm start --prefix chrome-network-inspector/bridge
 1. Открыть `chrome://extensions`.
 2. Включить **Developer mode**.
 3. Нажать **Load unpacked**.
-4. Выбрать:
-
-```text
-C:\Users\Admin\IdeaProjects\PiExtensionsLibrary\chrome-network-inspector\extension
-```
-
+4. Выбрать каталог `chrome-network-inspector/extension` внутри клона.
 5. Перезагрузить расширение после обновления файлов.
 6. В popup задать различимое имя профиля, например `Chrome — Работа` или `Edge — Тестовый`.
 
@@ -157,7 +153,7 @@ Permission `debugger` используется только во время яв
 ```json
 {
   "packages": [
-    "C:/Users/Admin/IdeaProjects/PiExtensionsLibrary"
+    "C:/dev/PiExtensionsLibrary"
   ]
 }
 ```
@@ -211,15 +207,28 @@ Screenshot выбранной фоновой вкладки технически
 ### Управление браузером, вкладками и страницей (`tab-control` / `full-control`)
 - `manage_browser_tab` (`tab-control` / `full-control`) — `open`, `navigate`, `reload`, `back`, `forward`, `activate`, `update`, `close`, `lock`, `unlock`, `release` (с опциональным `settleMs` для SPA).
 - `interact_with_page` (`full-control`) — `click`, `fill`, `select`, `press_key`, `scroll`, `wait` по `@eN`-ссылке из `get_browser_tab_text` или CSS-селектору (`frameId`, `settleMs`, защита паролей/секретов по умолчанию).
-- `manage_browser_window` — `list`, `open`, `focus`, `close`.
+- `manage_browser_window` — `list` доступен в режиме чтения. Для `open`, `focus` и `close` нужен `tab-control` или `full-control`.
 
-## Рабочий процесс анализа сети
+## Чтение страницы и пагинация
+
+В режиме **Только чтение** укажите профиль и вкладку через `/browser`. Вызовите `get_browser_tab_text` с `tabId` из `list_browser_tabs` или используйте текущий выбор. Вы получите структурированный текст, а интерактивные элементы могут иметь ссылки вида `@e1`. Если ответ содержит `nextOffset`, продолжите чтение с тем же `snapshotId` и передайте `nextOffset` в поле `offset`. При истечении снимка вызовите инструмент заново без `snapshotId`.
+
+## Проверка сетевого запроса
+
+Используйте отдельную вкладку с тестовой версией своего приложения и один и тот же `tabId` во всех вызовах. Для этих шагов достаточно **Только чтение**.
 
 1. Запустить capture через `manage_browser_network` с `action: "start"`.
-2. Выполнить нужное действие в Chrome (или через `manage_browser_tab`).
-3. Получить список через `manage_browser_network` с `action: "requests"`.
-4. Просмотреть выбранный `req-N` через `manage_browser_network` с `action: "exchange"`.
+2. Выполнить действие вручную в Chrome, например нажать кнопку обновления списка в тестовом приложении.
+3. Получить список через `manage_browser_network` с `action: "requests"`. Сузьте список по URL через `urlContains` или по методу через `method`.
+4. Просмотреть выбранный `req-N` через `manage_browser_network` с `action: "exchange"` и `id` из предыдущего ответа. Для проверки одних метаданных передайте `includeBodies: false`.
 5. Остановить capture через `manage_browser_network` с `action: "stop"`.
+
+## Проверка формы
+
+1. Откройте тестовую страницу формы с фиктивными данными. Выберите вкладку и включите **Полный** режим в её профиле.
+2. Прочитайте страницу через `get_browser_tab_text`. Выберите нужное поле по свежей ссылке `@eN`. Попросите Pi выполнить `interact_with_page` с `action: "fill"`, явным `tabId`, ссылкой `ref` и тестовым `value`.
+3. Перечитайте страницу перед следующим действием. Ввод, клик, выбор значения и отправка клавиши могут изменить DOM и инвалидировать снимок. Если действие возвращает `STALE_ELEMENT_REF` или `SNAPSHOT_EXPIRED`, получите новый снимок.
+4. Для SPA используйте `wait` с проверкой видимого текста или селектора, если интерфейс обновляется асинхронно. После проверки верните профиль в **Только чтение** через popup.
 
 ## Проверки и тесты
 
