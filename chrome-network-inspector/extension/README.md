@@ -1,96 +1,37 @@
-# Agent Page + Network Inspector (Chrome MV3)
+# Расширение Chrome MV3
 
-Chrome MV3 extension для управляемого доступа pi-агента к активной или явно выбранной вкладке. Каждый browser profile получает устойчивый `browserId` и может одновременно подключаться к общему локальному router.
+Браузерная часть [Chrome Active Tab Inspector](../README.md). В менеджере расширений Chrome отображается как **Agent Page Text Access**. Манифест требует Chrome 116+. Папку можно загрузить из клона через **Load unpacked**. Сборка расширения не требуется.
 
-## Возможности
+## Подключение профиля
 
-### On-demand page inspection
+1. Добавьте пакет в Pi по [инструкции установки](../README.md#установка) и вызовите `get_agent_access_status` для запуска bridge.
+2. Откройте popup расширения и вставьте токен из `~/.pi/agent/chrome-network-inspector/bridge-token`. Сохраните его и задайте имя, которое легко найти в списке `/browser`.
+3. Начните с **Только чтение**. Для каждого профиля загрузите расширение и выполните pairing отдельно.
+4. После обновления клона перезагрузите расширение через менеджер расширений и откройте popup для проверки связи.
 
-- accessibility-style outline видимого DOM и open Shadow DOM;
-- устойчивый browser identity и редактируемый label профиля;
-- список читаемых вкладок и чтение выбранной вкладки по `tabId`;
-- короткоживущие текстовые snapshots с ownership и отдельной quota для каждого pi client;
-- headings, text, links, controls, tables, tree items и ARIA landmarks;
-- inventory изображений и получение выбранного PNG/JPEG/WebP/GIF;
-- PNG screenshot только видимой области активной вкладки;
-- sanitization чувствительных URL parameters;
-- лимиты по DOM nodes, времени, строкам и размеру.
+| Пункт в popup | Что разрешено |
+| --- | --- |
+| **Выключен** (`off`) | Новые обращения агента заблокированы. Активная сетевая запись останавливается. |
+| **Только чтение** (`read-only`) | Структурированный текст, изображения, скриншот активной вкладки и явный запуск записи сети. |
+| **Вкладки** (`tab-control`) | Чтение плюс управление вкладками и окнами. |
+| **Полный** (`full-control`) | Управление вкладками и действия на странице, включая ввод и клики. |
 
-### Explicit network inspection
+Кнопка **Сбросить в Read-Only** отключает управление вкладками и страницей. Настройка политики доменов применяется для профиля. Список защищённых origins по умолчанию пуст. Выберите **Allowlist**, если профиль должен работать только на перечисленных origins. Заданные ограничения применяются при выборе доступных вкладок и при выполнении операций.
 
-После отдельного запуска capture через popup или bridge:
+Popup также показывает состояние соединения, блокировки и последние действия управления. Ручная запись сети из popup принадлежит локальному интерфейсу расширения. Для работы с записью через Pi запустите её из нужной сессии через `manage_browser_network`.
 
-- Chrome DevTools Protocol `Network` events активной вкладки;
-- HTTP method, URL, request/response headers;
-- request body и текстовый response body;
-- associated request cookies и blocked response cookies;
-- status, MIME, charset, protocol, endpoint, timing, cache, service worker и TLS metadata;
-- Server-Sent Events;
-- WebSocket handshake и frames;
-- initiator stack;
-- автоматическое определение JSON/GraphQL/form/multipart/XML/text/SSE/binary формата.
+## Разрешения браузера
 
-Capture хранится только в памяти. По умолчанию сохраняется до 500 exchanges и до 512 KiB на request/response body. Запись автоматически прекращается через 10 минут, при закрытии вкладки или смене origin. Capture закрепляется за `clientId` запустившей pi-сессии, поэтому параллельная сессия не может прочитать или остановить чужую запись.
+| Разрешение | Для чего используется |
+| --- | --- |
+| `storage` | Имя профиля, идентификатор, pairing token, режим доступа и политика origins. |
+| `tabs`, `tabGroups` | Выбор вкладок, метаданные и группировка вкладок, открытых агентом. |
+| `scripting`, `<all_urls>` | Чтение DOM, извлечение изображений и взаимодействие с разрешённой страницей. Политика профиля проверяется в расширении. |
+| `alarms` | Периодические проверки и переподключение. |
+| `debugger` | Подключение Chrome DevTools Protocol к вкладке на время явного network capture. Chrome может показать системную плашку. |
 
-## Установка
+## Что происходит во время работы
 
-1. Откройте `chrome://extensions`.
-2. Включите **Developer mode**.
-3. Нажмите **Load unpacked**.
-4. Выберите эту папку.
-5. Сначала вызовите в pi `get_agent_access_status`, чтобы автоматически запустить bridge.
-6. Скопируйте `~/.pi/agent/chrome-network-inspector/bridge-token` в поле pairing popup.
-7. Задайте этому профилю понятное имя, сохраните pairing token и включите доступ.
-8. Повторите установку и pairing в остальных профилях Chrome/Edge/Chromium, которые должны появляться в `/browser`.
+`background.js` запускает service worker, читает настройки и устанавливает WebSocket. По [Protocol v5](../bridge/README.md#аутентификация-и-маршрутизация-v5) bridge отправляет адресованные этому профилю команды. Расширение применяет ограничения доступа и выполняет запрос к Chrome API. При завершении service worker пропадают временные снимки, сетевые записи, leases и аудит. Pairing и настройки профиля остаются в `chrome.storage.local`.
 
-Permission `debugger` необходим только для явно запущенной сетевой записи. Chrome показывает debugging banner до остановки записи.
-
-## Popup
-
-- одноразовый pairing token для защищённого bridge;
-- общий ON/OFF доступ агента;
-- состояние bridge;
-- имя и короткий идентификатор browser profile;
-- проверка чтения текущей вкладки;
-- ручной локальный start/stop network capture и число записанных запросов.
-
-Capture, запущенный из popup, принадлежит локальному UI. Для последующего анализа из pi запускайте capture соответствующим browser tool, чтобы ownership закрепился за нужной pi-сессией.
-
-Выключение общего доступа автоматически останавливает network capture.
-
-## Bridge protocol
-
-Protocol v4 передаёт в `AUTH` объект `browser` с `browserId`, label, product и context. Bridge хранит несколько таких подключений одновременно и маршрутизирует команды только в выбранный профиль. Запросы могут содержать `tabId`, чтобы работать с закреплённой фоновой вкладкой.
-
-Page operations:
-
-- `GET_TABS`
-- `GET_TAB_TEXT`
-- `GET_ACTIVE_TAB_TEXT` — legacy compatibility
-- `GET_ACTIVE_TAB_IMAGES`
-- `GET_ACTIVE_TAB_IMAGE`
-- `CAPTURE_ACTIVE_TAB`
-
-Network operations:
-
-- `START_NETWORK_CAPTURE`
-- `GET_NETWORK_CAPTURE_STATUS`
-- `GET_NETWORK_REQUESTS`
-- `GET_NETWORK_EXCHANGE`
-- `STOP_NETWORK_CAPTURE`
-
-## Безопасность
-
-- Capture выключен по умолчанию и запускается отдельно.
-- Без sensitive-режима cookie values, authentication headers, secret-like URL/body fields и Set-Cookie скрываются; неподдерживаемые body fail closed и возвращают `bodyOmittedReason`.
-- Binary response bodies не извлекаются.
-- Bridge доступен только через loopback, проверяет pairing token, extension origin, protocol version и browser identity.
-- Capture ownership не раскрывает `clientId` другой pi-сессии.
-- Capture имеет TTL и останавливается при смене origin; после анализа его всё равно рекомендуется остановить явно.
-
-## Известные ограничения
-
-- DevTools и extension debugger могут конфликтовать за одну вкладку.
-- Restricted pages (`chrome://`, `chrome-extension://` и т. п.) недоступны.
-- In-memory capture теряется при перезапуске service worker/extension.
-- Для запуска нужен Chrome 116+.
+Системные страницы Chrome недоступны. Снимок экрана охватывает только видимую область активной вкладки. DevTools и capture могут конфликтовать за debugger одной вкладки. При проблемах со связью откройте popup и проверьте [диагностику](../../docs/setup.md#что-делать-при-ошибке).
