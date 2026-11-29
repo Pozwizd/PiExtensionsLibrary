@@ -101,15 +101,16 @@ Logout вызывает штатный `ModelRuntime.logout()` после под
 | `STAGE_PORT` | Первый порт. По умолчанию 31415, при занятых портах хост пробует ещё до семи следующих. |
 | `STAGE_OPEN=0` | Отключает автоматическое открытие браузера. |
 | `STAGE_SESSION` | Путь к JSONL-файлу из общего каталога текущего проекта. Перед запуском завершите пишущую консоль для этого файла. |
-| `PI_CLI` | Абсолютный путь к установленному `dist/bundle/cli.js`. Укажите, если SDK не нашёлся автоматически. |
+| `PI_CLI` | Абсолютный путь к установленному `dist/bundle/cli.js`. [Настройка пути для Windows, macOS и Linux](../docs/setup.md#поиск-pi-sdk) |
 | `PI_CODING_AGENT_SESSION_DIR` | Переопределяет хранилище сессий, имеет приоритет над `sessionDir` из настроек Pi. |
 
-[Примеры для PowerShell и Bash](../docs/setup.md#запуск-stage-для-выбранной-папки)
+[Примеры запуска для PowerShell и Bash](../docs/setup.md#запуск-stage-для-выбранной-папки) · [Как продолжить сессию из TUI](../docs/workflows.md#продолжить-записанную-сессию-pi-в-stage)
 
 ## Проверки
 
 ```sh
 npm run test:stage
+npm ci --prefix pi-stage/frontend
 npm run build --prefix pi-stage/frontend
 # Bash: интеграция с установленным SDK без вызовов модели и пользовательских расширений
 STAGE_SDK_TEST=1 node --test pi-stage/test/{sdk-integration,shared-storage,management-sdk}.test.mjs
