@@ -1,107 +1,64 @@
 # Pi Extensions Library
 
-Canonical local pi package for extensions maintained on this machine.
+Локальные инструменты для [Pi Coding Agent](https://pi.dev/). Chrome Active Tab Inspector даёт Pi доступ к выбранной вкладке Chromium-браузера: можно читать страницу, проверять сетевые запросы и, с разрешения пользователя, управлять вкладкой. Stage запускает отдельный веб-интерфейс для работы с Pi-сессиями.
 
-## Products
+| Продукт | Что можно делать | Где читать дальше |
+| --- | --- | --- |
+| **Chrome Active Tab Inspector** | Выбрать профиль и вкладку через `/browser`, прочитать DOM, сделать снимок видимой области, посмотреть HTTP/SSE/WebSocket, воспроизвести шаги на тестовой странице. | [Установка, инструменты и сценарии](chrome-network-inspector/README.md) |
+| **Stage** | Вести чат с агентом, просматривать вызовы инструментов и дерево сессии, открывать историю проекта и отвечать на диалоги расширений из браузера. | [Команды, сессии и настройки](pi-stage/README.md) |
 
-### Chrome Active Tab Inspector
+Inspector работает в терминальном Pi и в Stage. Для одного лишь Stage установка Chrome-расширения не требуется.
 
-`chrome-network-inspector/` — единый продукт для управляемого анализа и контроля вкладок/окон Chrome из pi (Bridge Protocol v5).
+## Быстрый старт
 
-Он состоит из трёх модульных слоёв:
-
-```text
-chrome-network-inspector/
-├── index.ts       # тонкая точка входа pi extension
-├── adapter/       # автозапуск bridge, HTTP-клиент, выбор контекста и инструменты pi
-├── bridge/        # модульный loopback HTTP/WebSocket bridge (Protocol v5)
-├── extension/     # модульное Chrome MV3 extension (protocol, core, transport, inspection, injected, control, network + popup.html/popup.js)
-├── test/          # unit-тесты pi adapter
-└── README.md      # установка, архитектура, безопасность и эксплуатация
-```
-
-Поток данных:
-
-```text
-pi session (TUI / pi-stage) → pi adapter → authenticated browser router (v5) → browserId-routed WebSocket → selected browser profile → selected / managed tab
-```
-
-Поддерживаются 11 компактных инструментов Pi (`get_browser_tab_text` с `@eN`-ссылками, `interact_with_page`, `manage_browser_network`, `manage_browser_tab` / `manage_browser_window` с `settleMs` и др.), режимы доступа `off`, `read-only` (по умолчанию при включении и миграции), `tab-control` (управление вкладками и окнами) и `full-control` (Tier 2 взаимодействие со страницей: клики, ввод текста, select, клавиши, прокрутка и ожидание DOM), политика Protected Origins / Allowlist, блокировка опасных схем и чувствительных полей, SSRF-защита, подтверждение закрытия чужих/закреплённых вкладок (`TAB_CLOSE_PROTECTED`), multi-session tab leases и группировка вкладок `Pi · <id>`. Команда `/browser` работает как в терминальном TUI pi, так и в веб-интерфейсе `pi-stage`.
-
-Подробное описание: [`chrome-network-inspector/README.md`](chrome-network-inspector/README.md).
-
-### Stage
-
-`pi-stage/` — самостоятельный локальный веб-интерфейс Pi на Angular: чат, траектория инструментов, контекст, дерево и веб-диалоги расширений.
-
-Запуск `npm run stage` поднимает отдельный хост с Pi SDK. Он владеет собственной сессией и не управляет уже открытой консолью.
-
-Подробное описание: [`pi-stage/README.md`](pi-stage/README.md).
-
-## Connect to a project
-
-Add the package to the target project's `.pi/settings.json`:
-
-```json
-{
-  "packages": [
-    "C:/Users/Admin/IdeaProjects/PiExtensionsLibrary"
-  ]
-}
-```
-
-Alternatively install it through pi:
+Понадобятся Git, npm и установленный Pi. Node.js **22.x начиная с 22.19** подходит для установки Pi через npm и сборки Angular 19. Inspector требует **Chrome 116+** или совместимый Chromium-браузер. Для отправки сообщений модели настройте провайдера в Pi. [Установка Pi](https://docs.pi.dev/latest/quickstart) · [Таблица совместимости Angular](https://angular.dev/reference/versions)
 
 ```bash
-pi install -l C:/Users/Admin/IdeaProjects/PiExtensionsLibrary
+git clone https://github.com/Pozwizd/PiExtensionsLibrary.git
+cd PiExtensionsLibrary
+npm install --ignore-scripts --no-package-lock
 ```
 
-Local-path packages are loaded directly without copying. Updates become active after `/reload` or the next pi start.
-
-## Quick start for Chrome Active Tab Inspector
-
-Install package dependencies:
+### Запустить Stage
 
 ```bash
-npm install
-```
-
-Bridge запускается автоматически при старте pi-сессии или первом browser-tool вызове; держать отдельный терминал не требуется.
-
-Load this directory through `chrome://extensions` → **Load unpacked**:
-
-```text
-C:\Users\Admin\IdeaProjects\PiExtensionsLibrary\chrome-network-inspector\extension
-```
-
-Reload pi, вызовите `get_agent_access_status`, затем один раз вставьте токен из `~/.pi/agent/chrome-network-inspector/bridge-token` в popup каждого нужного браузерного профиля, задайте профилю понятное имя и выберите режим доступа (`read-only` для чтения/сети, `tab-control` для управления вкладками и окнами или `full-control` / «Полный» для взаимодействия со страницей). Команда `/browser` выбирает профиль и вкладку отдельно для текущей pi-сессии (в TUI и `pi-stage`).
-
-## Quick start for Stage
-
-Из корня репозитория выполните:
-
-```sh
 npm run stage
 ```
 
-Для глобального запуска один раз выполните `npm link --ignore-scripts --legacy-peer-deps` из этого репозитория. После этого команда `pi-stage` доступна из любой папки проекта и использует её как рабочую.
+Хост запускает Pi SDK в рабочей папке репозитория и создаёт новую сессию. Откройте полный локальный адрес из терминала. После строки `Stage agent ready (SDK)` можно открыть `/settings` даже без настроенной модели. Готовая сборка интерфейса уже в репозитории.
 
-Хост открывает браузер и выводит URL с токеном. API без токена отвечает 401 (запросы фронтенда используют `Authorization: Bearer`). Сессии совместимы с консолью и хранятся в `~/.pi/agent/sessions/<encoded-cwd>/`; не продолжайте одну сессию одновременно в двух интерфейсах; остановка — `Ctrl+C` в терминале запуска. При изменении Angular-фронтенда: `npm ci --prefix pi-stage/frontend`, затем `npm run build --prefix pi-stage/frontend`.
+Для другой рабочей папки задайте [`STAGE_CWD`](docs/setup.md#запуск-stage-для-выбранной-папки) или используйте [команду `pi-stage`](pi-stage/README.md#глобальная-команда) из этой папки. При `PI_CLI_NOT_FOUND` укажите [явный путь к Pi SDK](docs/setup.md#поиск-pi-sdk). Чтобы остановить хост, нажмите `Ctrl+C`.
 
-## Tests & Verification
+### Подключить Inspector
+
+1. В папке целевого проекта добавьте локальный пакет командой `pi install -l "/absolute/path/to/PiExtensionsLibrary"`. На Windows можно указать путь вида `C:/dev/PiExtensionsLibrary`. Затем запустите Pi или выполните `/reload` в уже открытом Pi.
+2. В нужном профиле Chrome откройте `chrome://extensions`, включите **Developer mode** и через **Load unpacked** выберите `chrome-network-inspector/extension` внутри клона. [Установка распакованных расширений Chrome](https://developer.chrome.com/docs/extensions/get-started/tutorial/hello-world#load-unpacked)
+3. Дождитесь автозапуска bridge при открытии сессии или попросите Pi вызвать `get_agent_access_status`. Вставьте токен из файла `~/.pi/agent/chrome-network-inspector/bridge-token` в popup расширения и сохраните его. [Где найти файл на Windows и Linux](docs/setup.md#проверка-после-установки)
+4. Выберите **Только чтение** и откройте обычную HTTP(S)-страницу. В Pi введите `/browser`, выберите профиль и вкладку. Первый запрос можно сформулировать так: «Прочитай заголовки выбранной вкладки».
+
+Для каждого браузерного профиля загрузка расширения и pairing выполняются отдельно. Если расширение добавлено для проекта через `pi install -l`, запускайте Stage с рабочей папкой этого же проекта. [Режимы доступа и диагностика](chrome-network-inspector/README.md)
+
+## Документация
+
+| Раздел | Содержание |
+| --- | --- |
+| [Установка и диагностика](docs/setup.md) | Настройка проекта, Windows и Bash, обновление, типовые ошибки. |
+| [Практические сценарии](docs/workflows.md) | Проверить HTTP-запрос и форму в Inspector, передать сессию из Pi TUI в Stage. |
+| [Архитектура и разработка](docs/architecture.md) | Потоки данных, ответственность модулей, хранилища, тесты и добавление расширения. |
+| [Автономность агента и расход токенов](docs/agent-autonomy.md) | Анализ Inspector и Stage, предложения по проверке действий и восстановлению задач, сценарии измерения. |
+| [Loopback Bridge](chrome-network-inspector/bridge/README.md) | Protocol v5, HTTP и WebSocket, переменные окружения. |
+| [Chrome MV3](chrome-network-inspector/extension/README.md) | Разрешения браузера, popup, состояние профиля и service worker. |
+| [Stage frontend](pi-stage/frontend/README.md) | Сборка Angular и обновление встроенной страницы. |
+
+## Проверки
 
 ```bash
 npm test
-npm run test:bridge
-npm run test:extension
-npm run test:adapter
-npm run test:stage
+npm ci --prefix pi-stage/frontend
 npm run typecheck
 npm run build --prefix pi-stage/frontend
 ```
 
-## Add another extension
+`npm test` запускает наборы bridge, Chrome extension, Pi adapter и Stage. Интеграции Stage с установленным SDK и headless Chrome запускаются [отдельно](pi-stage/README.md#проверки).
 
-Add a new extension entry and include it explicitly in the root `package.json` under `pi.extensions`. Explicit entries prevent support JavaScript files belonging to browser or bridge modules from being interpreted as pi extensions.
-
-Extensions execute with full local permissions. Review changes before reloading.
+Для полного `npm test` проверен Node.js 24. На Node.js 22 часть тестов MV3 может завершиться с `cancelledByParent`. Для Angular 19 используйте Node.js 22.x. [Проверки при разработке](docs/architecture.md#проверки-при-разработке)

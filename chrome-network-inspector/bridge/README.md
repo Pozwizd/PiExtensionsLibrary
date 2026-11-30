@@ -1,68 +1,53 @@
 # Loopback Bridge
 
-Bridge-модуль продукта [Chrome Active Tab Inspector](../README.md). Он работает как общий локальный browser router между несколькими pi-сессиями и несколькими Chrome/Edge/Chromium extension instances без внешнего сетевого доступа.
+Локальный HTTP/WebSocket-адаптер [Chrome Active Tab Inspector](../README.md). Один процесс обслуживает несколько Pi-сессий и браузерных профилей. По умолчанию Pi сам запускает bridge при старте сессии или первом вызове инструмента.
 
-## Запуск
+| Интерфейс | Адрес по умолчанию | Кто подключается |
+| --- | --- | --- |
+| HTTP | `http://127.0.0.1:17374` | Pi adapter |
+| WebSocket | `ws://127.0.0.1:17373/extension` | Chrome MV3 extension |
 
-В нормальном режиме bridge запускается автоматически при старте pi-сессии или первом browser-tool вызове. Ручной запуск нужен только для диагностики:
+## Запуск и конфигурация
+
+Для диагностики можно запустить bridge в отдельном терминале из корня клона, после установки зависимостей. Остановите прежний экземпляр, если он уже использует эти порты.
 
 ```bash
 npm start --prefix chrome-network-inspector/bridge
 ```
 
-При установке pi package зависимость `ws` устанавливается из корневого `package.json`. Для отдельного запуска только bridge можно выполнить `npm install` внутри этой директории.
+| Переменная | Кто читает | Назначение |
+| --- | --- | --- |
+| `CHROME_AGENT_BRIDGE_AUTOSTART` | Pi adapter | `0` отключает автозапуск. |
+| `CHROME_AGENT_BRIDGE_URL` | Pi adapter | HTTP-адрес bridge. Пользовательский адрес отключает стандартный автозапуск. |
+| `CHROME_AGENT_BRIDGE_TIMEOUT_MS` | Pi adapter | Базовый таймаут запроса, по умолчанию 23 000 мс. |
+| `CHROME_AGENT_BRIDGE_TOKEN_FILE` | Pi adapter и bridge | Путь к файлу токена. По умолчанию `~/.pi/agent/chrome-network-inspector/bridge-token`. |
+| `CHROME_AGENT_BRIDGE_TOKEN` | Pi adapter и bridge | Явный токен вместо файла. Для pairing используйте то же значение в Chrome. |
+| `CHROME_AGENT_HTTP_PORT`, `CHROME_AGENT_WS_PORT` | Bridge | Порты ручного запуска. Клиенты по умолчанию используют стандартные адреса. |
+| `CHROME_AGENT_EXTENSION_ORIGIN` | Bridge | Дополнительное ограничение WebSocket одним origin вида `chrome-extension://<extension-id>`. |
 
-Endpoints:
+Для совместной работы штатных компонентов оставьте стандартные порты. При смене WebSocket-порта понадобится согласовать URL и CSP расширения с bridge. Пустой файл токена с существующим путём приводит к ошибке чтения. При обычном pairing используйте созданный bridge или адаптером токен из файла.
 
-- extension WebSocket: `ws://127.0.0.1:17373/extension`
-- pi HTTP: `http://127.0.0.1:17374`
+## Аутентификация и маршрутизация v5
 
-Порты можно изменить через `CHROME_AGENT_WS_PORT` и `CHROME_AGENT_HTTP_PORT`.
+- HTTP принимает `Authorization: Bearer <token>` и проверяет loopback Host и Origin. Запросы к конкретному профилю передают `browserId` в query либо, для POST, в JSON. При одном подключении bridge может выбрать его автоматически. При нескольких подключениях профиль указывают явно.
+- `X-Pi-Client-Id` обязателен для snapshots, сетевых операций и control routes. Он используется для привязки данных и leases к Pi-сессии.
+- Chrome открывает WebSocket с origin расширения. Первое сообщение `AUTH` содержит `protocolVersion: 5`, токен, `extensionId` и объект `browser` с `browserId`. Bridge проверяет соответствие origin, токен и версию. Повторное подключение заменяет только сокет этого профиля.
+- WebSocket поддерживает heartbeat и reconnect. Операции или ошибки сопоставляются с ожидающим запросом по ID. Константы и типы находятся в [`extension/protocol/`](../extension/protocol).
 
-## Pairing и аутентификация
+## HTTP-маршруты
 
-При первом запуске создаётся 256-битный токен:
+HTTP API обслуживает локальный адаптер. Для работы через Pi используйте [его инструменты](../README.md#инструменты-pi-11-компактных-инструментов).
 
-```text
-~/.pi/agent/chrome-network-inspector/bridge-token
-```
+| Группа | Методы и маршруты |
+| --- | --- |
+| Состояние | `GET /status`, `GET /browsers` |
+| Чтение | `GET /tabs`, `GET /tab/text`, `GET /tab/images`, `GET /tab/image`, `GET /tab/screenshot` |
+| Сетевой capture | `POST /network/start`, `GET /network/status`, `GET /network/requests`, `GET /network/exchange`, `POST /network/stop` |
+| Вкладки | `POST /tabs/open`, `/tabs/navigate`, `/tabs/reload`, `/tabs/history`, `/tabs/activate`, `/tabs/update`, `/tabs/close`, `/tabs/lock`, `/tabs/unlock` |
+| Страница | `POST /tab/interact` |
+| Окна | `GET /windows`, `POST /windows/open`, `POST /windows/focus`, `POST /windows/close` |
+| Освобождение сессии | `POST /session/release` |
 
-Все HTTP endpoints требуют заголовок `Authorization: Bearer <token>`. WebSocket принимает только `chrome-extension://` origin и требует первым сообщением protocol-v4 `AUTH` с тем же токеном и устойчивым `browserId`. Bridge хранит подключение в registry по `browserId`; повторное подключение заменяет только socket того же профиля и не отключает остальные браузеры.
+`/tab/text` принимает `tabId`, `snapshotId`, `offset` и `maxChars`. Для `/tab/image` используйте `frameId` и `index` из выдачи `/tab/images`. Сеть принимает опциональный `tabId`, `/network/requests` поддерживает фильтры, а `/network/exchange` требует ID запроса. Точные параметры описаны в [`routes/`](routes). Ошибка возвращается с `errorCode` и HTTP-статусом из [`errors.js`](../extension/protocol/errors.js).
 
-Путь токена можно переопределить `CHROME_AGENT_BRIDGE_TOKEN_FILE`, сам токен — `CHROME_AGENT_BRIDGE_TOKEN`, а точный разрешённый origin — `CHROME_AGENT_EXTENSION_ORIGIN`.
-
-## HTTP API
-
-Browser discovery:
-
-- `GET /status` — агрегированное состояние и список подключений;
-- `GET /browsers` — подключённые profiles с `browserId`, label, product, context и enabled state.
-
-Page inspection (`browserId` обязателен при нескольких подключениях):
-
-- `GET /tabs?browserId=<id>`
-- `GET /tab/text?browserId=<id>&tabId=<id>&snapshotId=<id>&offset=0&maxChars=40000` — также требует `X-Pi-Client-Id` для snapshot ownership;
-- `GET /get_active_tab_text` — legacy compatibility endpoint
-- `GET /get_active_tab_images?browserId=<id>&tabId=<optional>`
-- `GET /get_active_tab_image?browserId=<id>&tabId=<optional>&frameId=<id>&index=<index>`
-- `GET /capture_active_tab?browserId=<id>&tabId=<optional>`
-
-Network inspection требует `browserId` и заголовок `X-Pi-Client-Id`:
-
-- `POST /network/start?browserId=<id>&tabId=<optional>&maxRequests=500&maxBodyBytes=524288`
-- `GET /network/status`
-- `GET /network/requests?offset=0&limit=100&urlContains=<text>&method=POST`
-- `GET /network/exchange?id=req-1&includeBodies=true&includeSensitive=false`
-- `POST /network/stop`
-
-Bridge не записывает request/response bodies, cookie values или image binary data в лог. Логируются только тип операции, request id и безопасная служебная metadata.
-
-## Безопасность
-
-- HTTP и WebSocket серверы привязаны к `127.0.0.1`.
-- Browser selection не хранится глобально в bridge: `browserId` передаётся с каждым запросом, поэтому параллельные pi-сессии изолированы.
-- Network capture и text snapshots дополнительно изолируются по `X-Pi-Client-Id`.
-- HTTP защищён bearer token; WebSocket — origin validation, payload limit и authenticated handshake.
-- Network capture запускается и останавливается явно.
-- Sensitive redaction выполняется в Chrome extension до передачи exchange в bridge, кроме явно запрошенного `includeSensitive=true`.
-- Токен хранится в профиле пользователя и не логируется. Loopback endpoints всё равно не следует публиковать наружу.
+Bridge логирует служебные данные запросов. Буфер сетевых событий и redaction принадлежат Chrome extension. Токен предоставляет доступ к локальному API, поэтому держите endpoints на loopback и не передавайте токен в тикеты или логи.
