@@ -45,6 +45,7 @@ npm run stage
 | [Установка и диагностика](docs/setup.md) | Настройка проекта, Windows и Bash, обновление, типовые ошибки. |
 | [Практические сценарии](docs/workflows.md) | Проверить HTTP-запрос и форму в Inspector, передать сессию из Pi TUI в Stage. |
 | [Архитектура и разработка](docs/architecture.md) | Потоки данных, ответственность модулей, хранилища, тесты и добавление расширения. |
+| [Автономность агента и расход токенов](docs/agent-autonomy.md) | Анализ Inspector и Stage, предложения по проверке действий и восстановлению задач, сценарии измерения. |
 | [Loopback Bridge](chrome-network-inspector/bridge/README.md) | Protocol v5, HTTP и WebSocket, переменные окружения. |
 | [Chrome MV3](chrome-network-inspector/extension/README.md) | Разрешения браузера, popup, состояние профиля и service worker. |
 | [Stage frontend](pi-stage/frontend/README.md) | Сборка Angular и обновление встроенной страницы. |
