@@ -82,6 +82,8 @@ Stage binds exclusively to `127.0.0.1` with a one-time access token and reads/wr
 
 Full technical reference: [`chrome-network-inspector/README.md`](chrome-network-inspector/README.md) · [`pi-stage/README.md`](pi-stage/README.md).
 
+In-depth guides (RU): [Architecture](docs/architecture.md) · [Setup & diagnostics](docs/setup.md) · [Workflows](docs/workflows.md) · [Agent autonomy & token analysis](docs/agent-autonomy.md).
+
 ---
 
 ## Development & Verification
