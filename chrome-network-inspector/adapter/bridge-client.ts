@@ -25,7 +25,7 @@ const ERROR_GUIDANCE: Record<string, string> = {
     "Multiple browsers are connected. Run /browser or call select_browser_context with an explicit browserId.",
   BROWSER_SELECTION_CANCELLED: "Browser selection was cancelled.",
   BROWSER_UPDATE_REQUIRED:
-    "The connected Chrome extension uses an older incompatible protocol version. Reload or update the Chrome extension and retry.",
+    "The connected Chrome extension uses an older incompatible protocol version. Run /browser setup to sync updated files, Reload the extension in chrome://extensions, and retry.",
   BRIDGE_UPDATE_REQUIRED:
     "The running browser bridge is an older incompatible version. Stop it once and retry so Pi can start the updated bridge.",
   NOT_FOUND:
@@ -35,7 +35,7 @@ const ERROR_GUIDANCE: Record<string, string> = {
   SCREENSHOT_CAPTURE_FAILED:
     "Chrome failed to capture a screenshot of the active tab. Ensure the browser window is visible and focused, or use get_browser_tab_text.",
   EXTENSION_NOT_CONNECTED:
-    "Chrome extension did not reconnect within 10 seconds. Open its popup once to wake it, confirm pairing/access, and retry; the bridge itself does not need manual startup.",
+    "Chrome extension did not reconnect within 10 seconds. Run /browser setup if not yet installed, or open the extension popup once to wake it, confirm pairing/access, and retry.",
   EXTENSION_DISCONNECTED:
     "The selected browser extension disconnected while processing the request. Re-enable it and retry.",
   BROWSER_NOT_CONNECTED:

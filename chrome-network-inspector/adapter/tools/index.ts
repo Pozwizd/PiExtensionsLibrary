@@ -47,6 +47,8 @@ export function createBrowserExtension(
     pi,
     bridgeClient,
     ensureBridgeRunning,
+    getBridgeToken,
+    getBridgeRuntimeInfo,
   });
 
   session.registerLifecycleAndCommands();

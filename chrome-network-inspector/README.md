@@ -132,49 +132,37 @@ npm start --prefix chrome-network-inspector/bridge
 
 Автозапуск можно отключить через `CHROME_AGENT_BRIDGE_AUTOSTART=0`. Интегрированный режим использует фиксированные loopback-порты `17373`/`17374`. Переменные портов bridge предназначены только для отдельной диагностики: для полноценной смены портов необходимо также изменить URL в Chrome extension, а нестандартный `CHROME_AGENT_BRIDGE_URL` отключает автозапуск adapter.
 
-### 2. Загрузить Chrome extension
+### 2. Подключить pi package и загрузить Chrome extension
 
-1. Открыть `chrome://extensions`.
-2. Включить **Developer mode**.
-3. Нажать **Load unpacked**.
-4. Выбрать:
+1. Установить пакет в Pi:
 
-```text
-C:\Users\Admin\IdeaProjects\PiExtensionsLibrary\chrome-network-inspector\extension
+```bash
+pi install npm:pi-stage
+# или локально из клона репозитория:
+# pi install -l .
 ```
 
-5. Перезагрузить расширение после обновления файлов.
-6. В popup задать различимое имя профиля, например `Chrome — Работа` или `Edge — Тестовый`.
+2. Выполнить в Pi команду настройки:
+
+```text
+/browser setup
+```
+
+Команда автоматически запустит bridge (если он ещё не запущен), создаст pairing-токен в `~/.pi/agent/chrome-network-inspector/bridge-token` и скопирует актуальные файлы MV3-расширения в постоянный каталог `~/.pi/agent/chrome-network-inspector/extension`.
+
+3. Открыть `chrome://extensions` в Chrome/Edge, включить **Developer mode**, нажать **Load unpacked** и выбрать выведенный каталог (`~/.pi/agent/chrome-network-inspector/extension`).
+4. После обновления пакета снова выполнить `/browser setup` и нажать **Reload** в `chrome://extensions`.
+5. В popup задать различимое имя профиля, например `Chrome — Работа` или `Edge — Тестовый`.
 
 Для каждого браузерного профиля расширение загружается и pairing выполняется отдельно. Несколько окон одного профиля считаются одним браузерным контекстом; вкладки различаются по `windowId` и `tabId`.
 
 Permission `debugger` используется только во время явно запущенной сетевой записи. Chrome показывает системную debugging-плашку до остановки записи. Permission `tabGroups` используется для визуальной группировки вкладок агента (`Pi · <id>`).
 
-### 3. Подключить pi package
+### 3. Выполнить одноразовый pairing
 
-Добавить корень `PiExtensionsLibrary` в `.pi/settings.json` проекта:
-
-```json
-{
-  "packages": [
-    "C:/Users/Admin/IdeaProjects/PiExtensionsLibrary"
-  ]
-}
-```
-
-После изменения package выполнить `/reload` или перезапустить pi.
-
-### 4. Выполнить одноразовый pairing
-
-1. Вызвать `get_agent_access_status` — это автоматически запустит bridge и создаст токен.
-2. Открыть файл:
-
-```text
-~/.pi/agent/chrome-network-inspector/bridge-token
-```
-
-3. Вставить токен в popup Chrome extension и нажать **Сохранить pairing token**.
-4. Выбрать режим доступа: `read-only` (по умолчанию для безопасного чтения/сети), `tab-control` (управление вкладками и окнами) или `full-control` / «Полный» (взаимодействие со страницей). При необходимости настроить Protected Origins / Allowlist.
+1. Скопировать **Pairing Token**, который вывела команда `/browser setup` (или открыть `~/.pi/agent/chrome-network-inspector/bridge-token` вручную после вызова `get_agent_access_status`).
+2. Вставить токен в popup Chrome extension и нажать **Сохранить pairing token**.
+3. Выбрать режим доступа: `read-only` (по умолчанию для безопасного чтения/сети), `tab-control` (управление вкладками и окнами) или `full-control` / «Полный» (взаимодействие со страницей). При необходимости настроить Protected Origins / Allowlist.
 
 Токен не передаётся модели и сохраняется в `chrome.storage.local`. Повторять pairing после обычного перезапуска не нужно. Один токен может подключить несколько локальных браузерных профилей, каждому из которых расширение выдаёт отдельный устойчивый `browserId`. Bridge ожидает authenticated-подключение до 10 секунд. Если Chromium успел усыпить MV3 service worker после потери bridge, достаточно открыть popup нужного профиля один раз и повторить tool-вызов.
 

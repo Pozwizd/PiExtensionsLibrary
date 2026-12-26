@@ -5,6 +5,7 @@ import {
 } from "../../extension/protocol/constants.js";
 import { oneLine } from "../../extension/protocol/redaction.js";
 import type { BridgeClient } from "../bridge-client.ts";
+import { resolveStableExtensionDir } from "../onboarding.ts";
 import {
   errorMessage,
   optionalNumber,
@@ -366,6 +367,7 @@ export function registerInspectionTools({
     parameters: Type.Object({}, { additionalProperties: false }),
     async execute(_toolCallId, _params, signal) {
       const runtime = getBridgeRuntimeInfo();
+      const extensionDir = resolveStableExtensionDir(runtime.pairingTokenFile);
       const selectedContext = session.getSelectedContext();
       const clientId = session.getClientId();
       let status: JsonObject;
@@ -378,6 +380,8 @@ export function registerInspectionTools({
             optionalNumber(data.bridgeProtocolVersion) ?? runtime.bridgeProtocolVersion,
           bridgeUrl: runtime.bridgeUrl,
           pairingTokenFile: runtime.pairingTokenFile,
+          extensionDir,
+          onboardingCommand: "/browser setup",
           autoStart: runtime.autoStart,
           connected: data.connected === true,
           enabled: data.enabled === true,
@@ -393,6 +397,8 @@ export function registerInspectionTools({
           bridgeProtocolVersion: runtime.bridgeProtocolVersion,
           bridgeUrl: runtime.bridgeUrl,
           pairingTokenFile: runtime.pairingTokenFile,
+          extensionDir,
+          onboardingCommand: "/browser setup",
           autoStart: runtime.autoStart,
           connected: false,
           enabled: false,

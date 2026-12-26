@@ -67,6 +67,9 @@ async function shutdown() {
 }
 process.on("SIGINT", () => void shutdown());
 process.on("SIGTERM", () => void shutdown());
+process.on("message", (msg) => {
+  if (msg && typeof msg === "object" && msg.type === "shutdown") void shutdown();
+});
 try {
   await agent.start(server.hub);
   process.stdout.write('Stage agent ready (SDK)\n');

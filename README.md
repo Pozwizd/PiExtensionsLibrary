@@ -1,107 +1,109 @@
-# Pi Extensions Library
+# pi-stage — Stage Web Cockpit + Chrome Inspector for Pi
 
-Canonical local pi package for extensions maintained on this machine.
+> [Русская документация (README.ru.md)](README.ru.md)
 
-## Products
+All-in-one [`pi`](https://pi.dev) package bundling two tightly integrated tools in a single install:
 
-### Chrome Active Tab Inspector
+1. **Stage Web Cockpit (`pi-stage/`)** — a standalone local Angular web UI powered directly by the Pi SDK process (3-pane workspace with project sessions, live chat/trajectory/tree view, context & run inspector, `/settings`, OAuth/API-key account management via `/login` & `/logout`, and extension dialog modals).
+2. **Chrome Active Tab Inspector & Controller (`chrome-network-inspector/`)** — a security-first Bridge Protocol v5 extension letting Pi inspect and drive tabs, windows, network traffic, and page DOM inside your real, signed-in Chrome/Edge profiles.
 
-`chrome-network-inspector/` — единый продукт для управляемого анализа и контроля вкладок/окон Chrome из pi (Bridge Protocol v5).
+Both work seamlessly together: `/browser` profile/tab pickers and `TAB_CLOSE_PROTECTED` close confirmations work identically in the Pi terminal TUI and inside Stage's browser modal dialogs.
 
-Он состоит из трёх модульных слоёв:
+---
 
-```text
-chrome-network-inspector/
-├── index.ts       # тонкая точка входа pi extension
-├── adapter/       # автозапуск bridge, HTTP-клиент, выбор контекста и инструменты pi
-├── bridge/        # модульный loopback HTTP/WebSocket bridge (Protocol v5)
-├── extension/     # модульное Chrome MV3 extension (protocol, core, transport, inspection, injected, control, network + popup.html/popup.js)
-├── test/          # unit-тесты pi adapter
-└── README.md      # установка, архитектура, безопасность и эксплуатация
-```
+## Quick Install
 
-Поток данных:
-
-```text
-pi session (TUI / pi-stage) → pi adapter → authenticated browser router (v5) → browserId-routed WebSocket → selected browser profile → selected / managed tab
-```
-
-Поддерживаются 11 компактных инструментов Pi (`get_browser_tab_text` с `@eN`-ссылками, `interact_with_page`, `manage_browser_network`, `manage_browser_tab` / `manage_browser_window` с `settleMs` и др.), режимы доступа `off`, `read-only` (по умолчанию при включении и миграции), `tab-control` (управление вкладками и окнами) и `full-control` (Tier 2 взаимодействие со страницей: клики, ввод текста, select, клавиши, прокрутка и ожидание DOM), политика Protected Origins / Allowlist, блокировка опасных схем и чувствительных полей, SSRF-защита, подтверждение закрытия чужих/закреплённых вкладок (`TAB_CLOSE_PROTECTED`), multi-session tab leases и группировка вкладок `Pi · <id>`. Команда `/browser` работает как в терминальном TUI pi, так и в веб-интерфейсе `pi-stage`.
-
-Подробное описание: [`chrome-network-inspector/README.md`](chrome-network-inspector/README.md).
-
-### Stage
-
-`pi-stage/` — самостоятельный локальный веб-интерфейс Pi на Angular: чат, траектория инструментов, контекст, дерево и веб-диалоги расширений.
-
-Запуск `npm run stage` поднимает отдельный хост с Pi SDK. Он владеет собственной сессией и не управляет уже открытой консолью.
-
-Подробное описание: [`pi-stage/README.md`](pi-stage/README.md).
-
-## Connect to a project
-
-Add the package to the target project's `.pi/settings.json`:
-
-```json
-{
-  "packages": [
-    "C:/Users/Admin/IdeaProjects/PiExtensionsLibrary"
-  ]
-}
-```
-
-Alternatively install it through pi:
+Install via Pi (npm or GitHub):
 
 ```bash
-pi install -l C:/Users/Admin/IdeaProjects/PiExtensionsLibrary
+pi install npm:pi-stage
 ```
 
-Local-path packages are loaded directly without copying. Updates become active after `/reload` or the next pi start.
-
-## Quick start for Chrome Active Tab Inspector
-
-Install package dependencies:
+Or directly from GitHub:
 
 ```bash
+pi install git:github.com/Pozwizd/PiExtensionsLibrary
+```
+
+Optional CLI install for launching Stage directly from any project directory:
+
+```bash
+npm install -g pi-stage
+# or run on demand without global install:
+npx pi-stage
+```
+
+---
+
+## 30-Second Chrome Setup (`/browser setup`)
+
+The loopback bridge (`127.0.0.1:17374`) starts automatically on Pi session startup or on the first browser tool call — no separate daemon terminal is needed.
+
+1. Run inside Pi:
+   ```text
+   /browser setup
+   ```
+   This starts the bridge, ensures a pairing token exists at `~/.pi/agent/chrome-network-inspector/bridge-token`, copies the unpacked Chrome extension runtime files to a stable path (`~/.pi/agent/chrome-network-inspector/extension`), and prints both the folder path and pairing token.
+2. In Chrome/Edge, open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select `~/.pi/agent/chrome-network-inspector/extension`.
+3. Open the extension popup, set a profile label (e.g. `Chrome — Work`), paste the **Pairing Token**, and pick an access mode:
+   - `read-only` (default): inspect tabs, accessibility-style page text with `@eN` refs, screenshots, images, and CDP network logs.
+   - `tab-control`: open, navigate, focus, reload, close, and group tabs/windows (`Pi · <id>`).
+   - `full-control`: Tier 2 DOM interaction via `interact_with_page` (`click`, `fill`, `select`, `press_key`, `scroll`, `wait`).
+4. Run `/browser` inside Pi TUI or Stage to bind a profile and tab (or follow the active tab) for the current session.
+
+---
+
+## Launching Stage Web Cockpit
+
+Start Stage for your current project directory in either way:
+
+- **From inside Pi TUI:**
+  ```text
+  /stage open
+  ```
+  Use `/stage` (or `/stage status`) to view status and `/stage stop` to shut it down cleanly.
+- **Standalone from any repository:**
+  ```bash
+  npx pi-stage
+  # or if installed globally:
+  pi-stage
+  ```
+
+Stage binds exclusively to `127.0.0.1` with a one-time access token and reads/writes standard Pi project sessions under `~/.pi/agent/sessions/<encoded-cwd>/`. Do not resume the same session simultaneously in both Stage and a console Pi process.
+
+---
+
+## Security & Tool Surface (`chrome-network-inspector`)
+
+- **Per-profile privilege tiers:** `off`, `read-only`, `tab-control`, and `full-control` enforced inside the Chrome extension without exposing raw `eval`/CDP command injection to the LLM.
+- **Origin & transport hardening:** pairing token authentication on loopback HTTP/WS, Protected Origins & Allowlist enforcement, `http://`/`https://`-only navigation guardrails (blocking `chrome://`, `file://`, `javascript:`, `data:`), private/loopback SSRF filtering, sensitive-field protection (`SENSITIVE_FIELD_BLOCKED`), and header/body secret redaction.
+- **Multi-profile & multi-session safety:** `browserId` profile routing, multi-session tab leases (`409 TAB_LOCKED_BY_OTHER_SESSION`), and confirmation prompts before closing user-opened or pinned tabs (`TAB_CLOSE_PROTECTED`).
+- **11 compact tools:** `get_agent_access_status`, `select_browser_context`, `list_browser_tabs`, `get_browser_tab_text`, `get_active_tab_images`, `get_active_tab_image`, `capture_active_tab`, `manage_browser_network`, `manage_browser_tab`, `manage_browser_window`, and `interact_with_page`.
+
+Full technical reference: [`chrome-network-inspector/README.md`](chrome-network-inspector/README.md) · [`pi-stage/README.md`](pi-stage/README.md).
+
+---
+
+## Development & Verification
+
+```bash
+git clone https://github.com/Pozwizd/PiExtensionsLibrary.git
+cd PiExtensionsLibrary
 npm install
-```
+pi install -l .
 
-Bridge запускается автоматически при старте pi-сессии или первом browser-tool вызове; держать отдельный терминал не требуется.
-
-Load this directory through `chrome://extensions` → **Load unpacked**:
-
-```text
-C:\Users\Admin\IdeaProjects\PiExtensionsLibrary\chrome-network-inspector\extension
-```
-
-Reload pi, вызовите `get_agent_access_status`, затем один раз вставьте токен из `~/.pi/agent/chrome-network-inspector/bridge-token` в popup каждого нужного браузерного профиля, задайте профилю понятное имя и выберите режим доступа (`read-only` для чтения/сети, `tab-control` для управления вкладками и окнами или `full-control` / «Полный» для взаимодействия со страницей). Команда `/browser` выбирает профиль и вкладку отдельно для текущей pi-сессии (в TUI и `pi-stage`).
-
-## Quick start for Stage
-
-Из корня репозитория выполните:
-
-```sh
-npm run stage
-```
-
-Для глобального запуска один раз выполните `npm link --ignore-scripts --legacy-peer-deps` из этого репозитория. После этого команда `pi-stage` доступна из любой папки проекта и использует её как рабочую.
-
-Хост открывает браузер и выводит URL с токеном. API без токена отвечает 401 (запросы фронтенда используют `Authorization: Bearer`). Сессии совместимы с консолью и хранятся в `~/.pi/agent/sessions/<encoded-cwd>/`; не продолжайте одну сессию одновременно в двух интерфейсах; остановка — `Ctrl+C` в терминале запуска. При изменении Angular-фронтенда: `npm ci --prefix pi-stage/frontend`, затем `npm run build --prefix pi-stage/frontend`.
-
-## Tests & Verification
-
-```bash
 npm test
 npm run test:bridge
 npm run test:extension
 npm run test:adapter
 npm run test:stage
 npm run typecheck
-npm run build --prefix pi-stage/frontend
+npm run pack:check
 ```
 
-## Add another extension
+If you modify the Angular frontend in `pi-stage/frontend/`:
 
-Add a new extension entry and include it explicitly in the root `package.json` under `pi.extensions`. Explicit entries prevent support JavaScript files belonging to browser or bridge modules from being interpreted as pi extensions.
-
-Extensions execute with full local permissions. Review changes before reloading.
+```bash
+npm ci --prefix pi-stage/frontend
+npm run build --prefix pi-stage/frontend
+```

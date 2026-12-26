@@ -12,12 +12,14 @@ import {
 import type {
   AccessMode,
   AdapterBrowserDescriptor,
+  BridgeRuntimeInfo,
   BrowserSelection,
   JsonObject,
   OriginPolicySummary,
   PiExtensionAPI,
   PiExtensionContext,
 } from "./types.ts";
+import { runBrowserSetup } from "./onboarding.ts";
 
 export const CONTEXT_ENTRY_TYPE = "chrome-network-inspector-context";
 const LEGACY_CONTEXT_ENTRY_TYPE = "chrome-browser-context-v1";
@@ -105,10 +107,14 @@ export function createSessionContext({
   pi,
   bridgeClient,
   ensureBridgeRunning,
+  getBridgeToken,
+  getBridgeRuntimeInfo,
 }: {
   pi: PiExtensionAPI;
   bridgeClient: BridgeClient;
   ensureBridgeRunning: (signal?: AbortSignal) => Promise<void>;
+  getBridgeToken?: () => Promise<string>;
+  getBridgeRuntimeInfo?: () => BridgeRuntimeInfo;
 }): SessionContextManager {
   let selectedContext: BrowserSelection | undefined;
   let clientId = `${process.pid}:${randomBytes(16).toString("hex")}`;
@@ -385,10 +391,25 @@ export function createSessionContext({
 
   function registerLifecycleAndCommands(): void {
     pi.registerCommand("browser", {
-      description: "Выбрать браузер и вкладку: /browser или /browser <browserId> [tabId]",
+      description: "Select browser/tab or run setup: /browser [setup | <browserId> [tabId]]",
       handler: async (args, ctx) => {
         try {
           const parts = args.trim().split(/\s+/).filter(Boolean);
+          const subcommand = parts[0]?.toLowerCase();
+          if (subcommand === "setup" || subcommand === "onboard") {
+            if (!getBridgeToken || !getBridgeRuntimeInfo) {
+              throw new Error("Browser setup is unavailable without bridge runtime configuration.");
+            }
+            const setup = await runBrowserSetup({
+              ensureBridgeRunning,
+              getBridgeToken,
+              getBridgeRuntimeInfo,
+              bridgeClient,
+              clientId,
+            });
+            ctx.ui.notify(setup.message, "info");
+            return;
+          }
           if (parts.length > 0) {
             const tabId =
               parts[1] === undefined ? undefined : requiredNonNegativeInteger(Number(parts[1]), "tabId");

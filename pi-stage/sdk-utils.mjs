@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { messageText } from "./journal.mjs";
 
 function managedPiCli() {
@@ -22,6 +22,9 @@ export function resolvePiCli(explicit) {
     join(homedir(), ".npm-global", "lib", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js"),
     "/usr/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
     "/usr/local/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+    "/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+    join(dirname(process.execPath), "..", "lib", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js"),
+    join(dirname(process.execPath), "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js"),
   ].filter(Boolean);
   const found = candidates.find((path) => existsSync(path));
   if (!found) throw new Error("PI_CLI_NOT_FOUND");

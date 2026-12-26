@@ -1,12 +1,65 @@
 {
-  "name": "@local/pi-extensions-library",
+  "name": "pi-stage",
   "version": "1.3.0",
-  "private": true,
-  "description": "Local pi products, including the multi-browser active-tab inspector",
-  "keywords": ["pi-package"],
+  "description": "All-in-one Stage web cockpit and secure multi-browser Chrome inspector/controller for the Pi coding agent",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Pozwizd/PiExtensionsLibrary.git"
+  },
+  "homepage": "https://github.com/Pozwizd/PiExtensionsLibrary#readme",
+  "bugs": {
+    "url": "https://github.com/Pozwizd/PiExtensionsLibrary/issues"
+  },
+  "keywords": [
+    "pi-package",
+    "pi-coding-agent",
+    "pi-stage",
+    "chrome",
+    "browser",
+    "network-inspector",
+    "web-ui",
+    "cockpit"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
   "bin": {
     "pi-stage": "./pi-stage/cli.mjs"
   },
+  "files": [
+    "CHANGELOG.md",
+    "LICENSE",
+    "README.md",
+    "README.ru.md",
+    "chrome-network-inspector/index.ts",
+    "chrome-network-inspector/display-utils.mjs",
+    "chrome-network-inspector/README.md",
+    "chrome-network-inspector/adapter/",
+    "chrome-network-inspector/bridge/*.mjs",
+    "chrome-network-inspector/bridge/routes/",
+    "chrome-network-inspector/bridge/package.json",
+    "chrome-network-inspector/bridge/README.md",
+    "chrome-network-inspector/extension/*.js",
+    "chrome-network-inspector/extension/*.html",
+    "chrome-network-inspector/extension/manifest.json",
+    "chrome-network-inspector/extension/package.json",
+    "chrome-network-inspector/extension/README.md",
+    "chrome-network-inspector/extension/control/",
+    "chrome-network-inspector/extension/core/",
+    "chrome-network-inspector/extension/injected/",
+    "chrome-network-inspector/extension/inspection/",
+    "chrome-network-inspector/extension/network/",
+    "chrome-network-inspector/extension/protocol/",
+    "chrome-network-inspector/extension/transport/",
+    "pi-stage/*.mjs",
+    "pi-stage/index.ts",
+    "pi-stage/package.json",
+    "pi-stage/README.md",
+    "pi-stage/skills/",
+    "pi-stage/vendor/",
+    "pi-stage/web/"
+  ],
   "scripts": {
     "test": "npm run test:bridge && npm run test:extension && npm run test:adapter && npm run test:stage",
     "test:bridge": "npm test --prefix chrome-network-inspector/bridge",
@@ -14,10 +67,18 @@
     "test:adapter": "node --test chrome-network-inspector/test/*.test.mjs",
     "test:stage": "node --test pi-stage/test/*.test.mjs",
     "typecheck": "npm exec --prefix pi-stage/frontend -- tsc -p tsconfig.json --noEmit && npm exec --prefix pi-stage/frontend -- tsc -p pi-stage/frontend/tsconfig.app.json --noEmit",
-    "stage": "node pi-stage/host.mjs"
+    "stage": "node pi-stage/host.mjs",
+    "pack:check": "npm pack --dry-run"
   },
   "pi": {
-    "extensions": ["./chrome-network-inspector/index.ts", "./pi-stage/index.ts"]
+    "extensions": [
+      "./chrome-network-inspector/index.ts",
+      "./pi-stage/index.ts"
+    ],
+    "skills": [
+      "./pi-stage/skills"
+    ],
+    "changelogPath": "./CHANGELOG.md"
   },
   "dependencies": {
     "ws": "^8.18.0"

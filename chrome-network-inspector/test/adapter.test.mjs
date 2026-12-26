@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -215,7 +215,7 @@ async function connectMockBrowser(
   return { socket, received };
 }
 
-function createMockPiHarness({ bridgeUrl, token = TOKEN, requestTimeoutMs = 2_000 } = {}) {
+function createMockPiHarness({ bridgeUrl, token = TOKEN, bridgeTokenFile, requestTimeoutMs = 2_000 } = {}) {
   const tools = new Map();
   const commands = new Map();
   const handlers = new Map();
@@ -244,6 +244,7 @@ function createMockPiHarness({ bridgeUrl, token = TOKEN, requestTimeoutMs = 2_00
     formatSize: stubFormatSize,
     bridgeUrl,
     bridgeToken: token,
+    bridgeTokenFile,
     bridgeAutoStart: false,
     requestTimeoutMs,
     ensureBridgeRunning: async () => {},
@@ -1343,4 +1344,50 @@ test("interact_with_page forwards all 6 actions, settleMs/timeoutMs, and validat
   assert.equal(waited.details.echo.text, "Course Completed");
   assert.equal(waited.details.echo.timeoutMs, 12_000);
   assert.equal(waited.details.echo.settleMs, 250);
+});
+
+test("/browser setup syncs unpacked extension without tests and reports pairing details", async (t) => {
+  const bridge = await startInProcessBridge(t);
+  await connectMockBrowser(t, bridge.wsPort, {
+    browserId: BROWSER_A,
+    accessMode: "read-only",
+  });
+
+  const dir = await mkdtemp(join(tmpdir(), "pi-browser-setup-"));
+  t.after(async () => {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  const tokenFile = join(dir, "bridge-token");
+  const expectedExtensionDir = join(dir, "extension");
+  const harness = createMockPiHarness({
+    bridgeUrl: `http://127.0.0.1:${bridge.httpPort}`,
+    bridgeTokenFile: tokenFile,
+  });
+  const ctx = createMockContext({ sessionId: "setup-1" });
+  await harness.emit("session_start", {}, ctx);
+
+  await harness.runCommand("browser", "setup", ctx);
+  const setupNote = ctx.notifications.at(-1);
+  assert.equal(setupNote?.level, "info");
+  assert.ok(setupNote?.message.includes(expectedExtensionDir));
+  assert.ok(setupNote?.message.includes(TOKEN));
+  assert.match(setupNote?.message || "", /Connected profiles:\s*1/);
+
+  // Alias `/browser onboard` also succeeds
+  await harness.runCommand("browser", "onboard", ctx);
+  assert.equal(ctx.notifications.at(-1)?.level, "info");
+
+  // Runtime extension files exist while tests are excluded
+  assert.ok((await stat(join(expectedExtensionDir, "manifest.json"))).isFile());
+  assert.ok((await stat(join(expectedExtensionDir, "background.js"))).isFile());
+  assert.ok((await stat(join(expectedExtensionDir, "popup.html"))).isFile());
+  assert.ok((await stat(join(expectedExtensionDir, "core", "permissions-guard.js"))).isFile());
+  await assert.rejects(() => stat(join(expectedExtensionDir, "test")));
+
+  // Tool status exposes extensionDir + onboardingCommand but never leaks pairingToken
+  const status = await harness.runTool("get_agent_access_status", {}, ctx);
+  assert.equal(status.details.extensionDir, expectedExtensionDir);
+  assert.equal(status.details.onboardingCommand, "/browser setup");
+  assert.equal(JSON.stringify(status.details).includes(TOKEN), false);
 });
